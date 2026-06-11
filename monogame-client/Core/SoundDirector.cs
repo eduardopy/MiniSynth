@@ -31,6 +31,7 @@ public sealed class SoundDirector
     private float _previousCharge;
     private int _previousBeaconIndex;
     private bool _previousFleeing;
+    private int _previousIntruders;
 
     private SoundDirector(SimulationHost host)
     {
@@ -131,6 +132,15 @@ public sealed class SoundDirector
         }
 
         _previousFleeing = fleeing;
+
+        int intruders = state.Intruders.Count;
+        if (intruders > _previousIntruders)
+        {
+            Play(_lockAlarm, 0.34f, 0.3f);
+            Play(_impactShip, 0.34f);
+        }
+
+        _previousIntruders = intruders;
 
         if (state.BeaconIndex != _previousBeaconIndex)
         {
