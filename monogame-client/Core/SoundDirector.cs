@@ -1,0 +1,204 @@
+using Microsoft.Xna.Framework.Audio;
+
+namespace LanternFlight.MonoGame.Core;
+
+/// <summary>
+/// Procedural audio: every cue is synthesized PCM at startup (the client ships zero
+/// assets, sound included). Watches the simulation each frame and voices weapon fire,
+/// impacts, the firing-solution alarm, pause ticks, jumps, and run outcomes.
+/// Construction is fail-soft: with no audio device the game stays silent and alive.
+/// </summary>
+public sealed class SoundDirector
+{
+    private const int SampleRate = 22050;
+
+    private readonly SimulationHost _host;
+    private readonly SoundEffect _click;
+    private readonly SoundEffect _playerFire;
+    private readonly SoundEffect _enemyFire;
+    private readonly SoundEffect _impactEnemy;
+    private readonly SoundEffect _impactShip;
+    private readonly SoundEffect _lockAlarm;
+    private readonly SoundEffect _pauseTick;
+    private readonly SoundEffect _jump;
+    private readonly SoundEffect _salvage;
+    private readonly SoundEffect _victory;
+    private readonly SoundEffect _defeat;
+
+    private int _lastPulseId;
+    private GamePhase _previousPhase;
+    private bool _previousPaused;
+    private float _previousCharge;
+    private int _previousBeaconIndex;
+
+    private SoundDirector(SimulationHost host)
+    {
+        _host = host;
+        _previousPhase = host.State.Phase;
+        _previousBeaconIndex = host.State.BeaconIndex;
+
+        _click = Synth(0.035f, t => Sine(t, 2100f) * Decay(t, 0.035f) * 0.5f);
+        _playerFire = Synth(0.10f, t => Saw(t, Sweep(t, 0.10f, 950f, 320f)) * Decay(t, 0.10f) * 0.6f);
+        _enemyFire = Synth(0.12f, t => Saw(t, Sweep(t, 0.12f, 520f, 190f)) * Decay(t, 0.12f) * 0.6f);
+        _impactEnemy = Synth(0.09f, t => (Noise(t) * 0.55f + Sine(t, 190f) * 0.5f) * Decay(t, 0.09f));
+        _impactShip = Synth(0.16f, t => (Noise(t) * 0.4f + Sine(t, 105f) * 0.75f) * Decay(t, 0.16f));
+        _lockAlarm = Synth(0.30f, t => Square(t, t % 0.15f < 0.075f ? 760f : 580f) * 0.25f * Attack(t, 0.02f));
+        _pauseTick = Synth(0.05f, t => Sine(t, 1350f) * Decay(t, 0.05f) * 0.35f);
+        _jump = Synth(0.32f, t => (Sine(t, Sweep(t, 0.32f, 180f, 860f)) * 0.6f + Noise(t) * 0.18f) * Decay(t, 0.32f));
+        _salvage = Synth(0.28f, t => Sine(t, t < 0.12f ? 660f : 990f) * Decay(t % 0.14f, 0.14f) * 0.45f);
+        _victory = Synth(0.55f, t => Sine(t, t < 0.16f ? 523f : t < 0.32f ? 659f : 784f) * Decay(t % 0.18f, 0.20f) * 0.5f);
+        _defeat = Synth(0.65f, t => Saw(t, 88f) * (1f - t / 0.65f) * 0.45f);
+    }
+
+    public static SoundDirector? TryCreate(SimulationHost host)
+    {
+        try
+        {
+            return new SoundDirector(host);
+        }
+        catch
+        {
+            // No audio device (or backend failure): play silent.
+            return null;
+        }
+    }
+
+    public void PlayClick()
+    {
+        Play(_click, 0.35f);
+    }
+
+    public void Update()
+    {
+        RunState state = _host.State;
+
+        foreach (CombatPulse pulse in _host.Pulses)
+        {
+            if (pulse.Id > _lastPulseId)
+            {
+                _lastPulseId = pulse.Id;
+                float pitch = (pulse.Shot % 3 - 1) * 0.08f;
+                Play(pulse.FromEnemy ? _enemyFire : _playerFire, 0.30f, pitch);
+            }
+
+            if (!pulse.ImpactPlayed && pulse.Age >= 0.16f)
+            {
+                pulse.ImpactPlayed = true;
+                Play(pulse.FromEnemy ? _impactShip : _impactEnemy, 0.38f);
+            }
+        }
+
+        if (state.Phase != _previousPhase)
+        {
+            switch (state.Phase)
+            {
+                case GamePhase.Combat:
+                    Play(_lockAlarm, 0.30f);
+                    break;
+                case GamePhase.Reward when _previousPhase == GamePhase.Combat:
+                    Play(_salvage, 0.40f);
+                    break;
+                case GamePhase.Victory:
+                    Play(_victory, 0.45f);
+                    break;
+                case GamePhase.Defeat:
+                    Play(_defeat, 0.45f);
+                    break;
+            }
+
+            _previousPhase = state.Phase;
+        }
+
+        if (state.Paused != _previousPaused)
+        {
+            _previousPaused = state.Paused;
+            Play(_pauseTick, 0.35f, state.Paused ? 0f : 0.25f);
+        }
+
+        float charge = state.Phase == GamePhase.Combat ? _host.Sim.EnemyWeaponCharge() : 0f;
+        if (charge > 0.85f && _previousCharge <= 0.85f)
+        {
+            Play(_lockAlarm, 0.28f);
+        }
+
+        _previousCharge = charge;
+
+        if (state.BeaconIndex != _previousBeaconIndex)
+        {
+            _previousBeaconIndex = state.BeaconIndex;
+            Play(_jump, 0.40f);
+        }
+    }
+
+    private static void Play(SoundEffect effect, float volume, float pitch = 0f)
+    {
+        try
+        {
+            effect.Play(volume, pitch, 0f);
+        }
+        catch
+        {
+            // A failed one-shot must never take the frame down.
+        }
+    }
+
+    // ----- synthesis -----
+
+    private static SoundEffect Synth(float seconds, Func<float, float> wave)
+    {
+        int samples = (int)(SampleRate * seconds);
+        byte[] data = new byte[samples * 2];
+        for (int i = 0; i < samples; i++)
+        {
+            float t = i / (float)SampleRate;
+            float value = Math.Clamp(wave(t), -1f, 1f);
+            short pcm = (short)(value * short.MaxValue * 0.85f);
+            data[i * 2] = (byte)(pcm & 0xFF);
+            data[i * 2 + 1] = (byte)((pcm >> 8) & 0xFF);
+        }
+
+        return new SoundEffect(data, SampleRate, AudioChannels.Mono);
+    }
+
+    private static float Sine(float t, float frequency)
+    {
+        return MathF.Sin(MathF.Tau * frequency * t);
+    }
+
+    private static float Square(float t, float frequency)
+    {
+        return MathF.Sin(MathF.Tau * frequency * t) >= 0f ? 1f : -1f;
+    }
+
+    private static float Saw(float t, float frequency)
+    {
+        float phase = t * frequency % 1f;
+        return phase * 2f - 1f;
+    }
+
+    /// <summary>Linear frequency sweep across the sound's duration.</summary>
+    private static float Sweep(float t, float seconds, float from, float to)
+    {
+        return from + (to - from) * Math.Clamp(t / seconds, 0f, 1f);
+    }
+
+    private static float Decay(float t, float seconds)
+    {
+        return MathF.Max(0f, 1f - t / seconds);
+    }
+
+    private static float Attack(float t, float seconds)
+    {
+        return Math.Clamp(t / seconds, 0f, 1f);
+    }
+
+    /// <summary>Deterministic white noise (hash of the sample index).</summary>
+    private static float Noise(float t)
+    {
+        uint x = (uint)(t * SampleRate);
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        return (x & 0xFFFF) / 32768f - 1f;
+    }
+}
