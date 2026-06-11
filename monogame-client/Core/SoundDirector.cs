@@ -30,6 +30,7 @@ public sealed class SoundDirector
     private bool _previousPaused;
     private float _previousCharge;
     private int _previousBeaconIndex;
+    private bool _previousFleeing;
 
     private SoundDirector(SimulationHost host)
     {
@@ -122,6 +123,14 @@ public sealed class SoundDirector
         }
 
         _previousCharge = charge;
+
+        bool fleeing = state.Phase == GamePhase.Combat && _host.Sim.EnemyFleeing();
+        if (fleeing && !_previousFleeing)
+        {
+            Play(_lockAlarm, 0.30f, -0.25f);
+        }
+
+        _previousFleeing = fleeing;
 
         if (state.BeaconIndex != _previousBeaconIndex)
         {
