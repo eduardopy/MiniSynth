@@ -54,17 +54,47 @@ public sealed class MusicDirector : IDisposable
         _host = host;
     }
 
+    /// <summary>
+    /// Finds the drop-in folder wherever the game was launched from: walks up from
+    /// both the exe directory and the working directory (a `dotnet run` from the repo
+    /// root must still find monogame-client/music several levels away from the exe).
+    /// </summary>
+    private static string? FindMusicDir()
+    {
+        IEnumerable<string?> roots = [AppContext.BaseDirectory, Environment.CurrentDirectory];
+        foreach (string? start in roots)
+        {
+            string? probe = start;
+            for (int depth = 0; depth < 5 && probe is not null; depth++)
+            {
+                string candidate = Path.Combine(probe, "music");
+                if (Directory.Exists(candidate) && Directory.EnumerateFiles(candidate)
+                        .Any(f => Path.GetExtension(f).ToLowerInvariant() is ".ogg" or ".mp3" or ".wma"))
+                {
+                    return candidate;
+                }
+
+                // dotnet run roots us at the repo: the client folder is one hop down.
+                string nested = Path.Combine(probe, "monogame-client", "music");
+                if (Directory.Exists(nested) && Directory.EnumerateFiles(nested)
+                        .Any(f => Path.GetExtension(f).ToLowerInvariant() is ".ogg" or ".mp3" or ".wma"))
+                {
+                    return nested;
+                }
+
+                probe = Path.GetDirectoryName(probe);
+            }
+        }
+
+        return null;
+    }
+
     public static MusicDirector? TryCreate(SimulationHost host)
     {
         try
         {
-            string dir = Path.Combine(AppContext.BaseDirectory, "music");
-            if (!Directory.Exists(dir))
-            {
-                dir = Path.Combine(Environment.CurrentDirectory, "music");
-            }
-
-            if (!Directory.Exists(dir))
+            string? dir = FindMusicDir();
+            if (dir is null)
             {
                 return null;
             }
@@ -143,14 +173,8 @@ public sealed class MusicDirector : IDisposable
         if (battle != _inBattle && _slot >= 0)
         {
             List<(Song Song, string Name)> from = _inBattle ? _battle : _explore;
-            string current = _slot < from.Count ? from[_slot].Name : "";
-            string baseName = current
-                .Replace("explore", "", StringComparison.OrdinalIgnoreCase)
-                .Replace("battle", "", StringComparison.OrdinalIgnoreCase);
-            pick = pool.FindIndex(t =>
-                t.Name.Replace("explore", "", StringComparison.OrdinalIgnoreCase)
-                    .Replace("battle", "", StringComparison.OrdinalIgnoreCase)
-                    .Equals(baseName, StringComparison.OrdinalIgnoreCase));
+            string baseName = PairKey(_slot < from.Count ? from[_slot].Name : "");
+            pick = pool.FindIndex(t => PairKey(t.Name) == baseName);
             if (pick < 0)
             {
                 pick = (_slot + 1) % pool.Count;
@@ -171,6 +195,18 @@ public sealed class MusicDirector : IDisposable
         {
             _slot = -1;
         }
+    }
+
+    /// <summary>
+    /// The mood-pair key: letters only, mood words removed - so "02. Foo (Battle)"
+    /// and "06. Foo (Explore)" agree despite track numbers and punctuation.
+    /// </summary>
+    private static string PairKey(string name)
+    {
+        string stripped = name
+            .Replace("explore", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("battle", "", StringComparison.OrdinalIgnoreCase);
+        return new string(stripped.Where(char.IsLetter).ToArray()).ToLowerInvariant();
     }
 
     public void Dispose()
