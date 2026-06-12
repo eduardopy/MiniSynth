@@ -17,6 +17,37 @@ public sealed class MusicDirector : IDisposable
     private bool _inBattle;
     private int _slot = -1;
     private float _retry;
+    private bool _enabled = true;
+
+    /// <summary>Number of usable tracks found in the drop-in folder.</summary>
+    public int TrackCount => _explore.Count + _battle.Count;
+
+    public bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            _enabled = value;
+            if (!value)
+            {
+                try
+                {
+                    MediaPlayer.Stop();
+                }
+                catch
+                {
+                }
+
+                _slot = -1;
+            }
+        }
+    }
+
+    public float Volume
+    {
+        get => MediaPlayer.Volume;
+        set => MediaPlayer.Volume = Math.Clamp(value, 0f, 1f);
+    }
 
     private MusicDirector(SimulationHost host)
     {
@@ -79,6 +110,11 @@ public sealed class MusicDirector : IDisposable
 
     public void Update(float dt)
     {
+        if (!_enabled)
+        {
+            return;
+        }
+
         _retry -= dt;
         if (_retry > 0f)
         {
