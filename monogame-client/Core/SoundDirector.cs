@@ -24,6 +24,9 @@ public sealed class SoundDirector
     private readonly SoundEffect _salvage;
     private readonly SoundEffect _victory;
     private readonly SoundEffect _defeat;
+    private readonly SoundEffect _heavySwitch;
+    private readonly SoundEffect _retune;
+    private readonly SoundEffect _hailSting;
 
     private int _lastPulseId;
     private GamePhase _previousPhase;
@@ -32,6 +35,7 @@ public sealed class SoundDirector
     private int _previousBeaconIndex;
     private bool _previousFleeing;
     private int _previousIntruders;
+    private bool _previousHail;
 
     private SoundDirector(SimulationHost host)
     {
@@ -50,6 +54,20 @@ public sealed class SoundDirector
         _salvage = Synth(0.28f, t => Sine(t, t < 0.12f ? 660f : 990f) * Decay(t % 0.14f, 0.14f) * 0.45f);
         _victory = Synth(0.55f, t => Sine(t, t < 0.16f ? 523f : t < 0.32f ? 659f : 784f) * Decay(t % 0.18f, 0.20f) * 0.5f);
         _defeat = Synth(0.65f, t => Saw(t, 88f) * (1f - t / 0.65f) * 0.45f);
+
+        // The desk's voice: a paddle throw is a contact tick over a low thunk; a
+        // retune is snow with a falling whistle; a hail is a two-tone comm chirp
+        // arriving through static.
+        _heavySwitch = Synth(0.09f, t =>
+            Sine(t, 1750f) * Decay(t, 0.012f) * 0.5f +
+            Sine(t, 132f) * Decay(t, 0.09f) * 0.85f +
+            Noise(t) * 0.12f * Decay(t, 0.03f));
+        _retune = Synth(0.34f, t =>
+            Noise(t) * 0.5f * Decay(t, 0.34f) +
+            Sine(t, Sweep(t, 0.34f, 1400f, 240f)) * 0.2f * Decay(t, 0.30f));
+        _hailSting = Synth(0.42f, t =>
+            Sine(t, t < 0.14f ? 622f : t < 0.27f ? 466f : 622f) * Decay(t % 0.14f, 0.15f) * 0.4f +
+            Noise(t) * 0.05f);
     }
 
     public static SoundDirector? TryCreate(SimulationHost host)
@@ -68,6 +86,18 @@ public sealed class SoundDirector
     public void PlayClick()
     {
         Play(_click, 0.35f);
+    }
+
+    /// <summary>A physical key or paddle on the desk being thrown.</summary>
+    public void PlayHeavySwitch()
+    {
+        Play(_heavySwitch, 0.5f);
+    }
+
+    /// <summary>A tube acquiring a new signal.</summary>
+    public void PlayRetune()
+    {
+        Play(_retune, 0.32f);
     }
 
     public void Update()
@@ -132,6 +162,14 @@ public sealed class SoundDirector
         }
 
         _previousFleeing = fleeing;
+
+        bool hail = _host.Sim.HasActiveSurrenderOffer();
+        if (hail && !_previousHail)
+        {
+            Play(_hailSting, 0.5f);
+        }
+
+        _previousHail = hail;
 
         int intruders = state.Intruders.Count;
         if (intruders > _previousIntruders)
