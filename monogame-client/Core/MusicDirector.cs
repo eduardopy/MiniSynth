@@ -13,16 +13,25 @@ namespace LanternFlight.MonoGame.Core;
 /// </summary>
 public sealed class MusicDirector : IDisposable
 {
+    private enum Mood
+    {
+        None,
+        Title,
+        Explore,
+        Battle
+    }
+
     private readonly List<string> _explore = [];
     private readonly List<string> _battle = [];
+    private readonly List<string> _title = [];
     private readonly SimulationHost _host;
 
     private SoundEffect? _currentEffect;
     private SoundEffectInstance? _current;
     private Task<SoundEffect?>? _decoding;
-    private string? _decodingPath;
-    private bool _decodingBattle;
-    private bool _inBattle;
+    private Mood _mood = Mood.None;
+    private Mood _decodingMood;
+    private bool _decodingLoop;
     private int _slot = -1;
     private bool _enabled = true;
     private float _volume = 0.45f;
@@ -33,7 +42,7 @@ public sealed class MusicDirector : IDisposable
         _host = host;
     }
 
-    public int TrackCount => _explore.Count + _battle.Count;
+    public int TrackCount => _explore.Count + _battle.Count + _title.Count;
 
     public bool Enabled
     {
@@ -114,8 +123,12 @@ public sealed class MusicDirector : IDisposable
                 .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".ogg" or ".mp3" or ".wma" or ".wav")
                 .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
             {
-                if (Path.GetFileNameWithoutExtension(file)
-                    .Contains("battle", StringComparison.OrdinalIgnoreCase))
+                string name = Path.GetFileNameWithoutExtension(file);
+                if (name.Contains("title", StringComparison.OrdinalIgnoreCase))
+                {
+                    director._title.Add(file);
+                }
+                else if (name.Contains("battle", StringComparison.OrdinalIgnoreCase))
                 {
                     director._battle.Add(file);
                 }
@@ -151,8 +164,9 @@ public sealed class MusicDirector : IDisposable
                 _currentEffect = effect;
                 _current = effect.CreateInstance();
                 _current.Volume = _volume;
+                _current.IsLooped = _decodingLoop;
                 _current.Play();
-                _inBattle = _decodingBattle;
+                _mood = _decodingMood;
             }
         }
 
@@ -163,25 +177,56 @@ public sealed class MusicDirector : IDisposable
         }
 
         _retry = 0.5f;
-        bool battle = _host.State.Phase == GamePhase.Combat && _host.State.Enemy is not null;
+        Mood want = _host.State.Phase == GamePhase.ShipSelect && _title.Count > 0 ? Mood.Title
+            : _host.State.Phase == GamePhase.Combat && _host.State.Enemy is not null && _battle.Count > 0
+                ? Mood.Battle
+                : Mood.Explore;
         bool ended = _current is null || _current.State == SoundState.Stopped;
-        if (battle == _inBattle && !ended)
+        if (want == _mood && !ended)
         {
             return;
         }
 
-        List<string> pool = battle && _battle.Count > 0 ? _battle
-            : _explore.Count > 0 ? _explore : _battle;
+        List<string> pool = want switch
+        {
+            Mood.Title => _title,
+            Mood.Battle => _battle,
+            _ => _explore
+        };
+        if (pool.Count == 0)
+        {
+            pool = _explore.Count > 0 ? _explore : _battle.Count > 0 ? _battle : _title;
+        }
+
         if (pool.Count == 0)
         {
             return;
         }
 
         int pick;
-        if (battle != _inBattle && _slot >= 0 && _current is not null)
+        if (want == Mood.Title)
         {
-            // Prefer the paired arrangement of what's already playing.
-            List<string> from = _inBattle ? _battle : _explore;
+            pick = 0;
+        }
+        else if (_mood is Mood.Title or Mood.None)
+        {
+            // The run opens on the flagship pair: lost ship if the library has it,
+            // else the first track that owns a battle arrangement.
+            pick = pool.FindIndex(p => PairKey(p).Contains("lostship"));
+            if (pick < 0)
+            {
+                pick = pool.FindIndex(p => _battle.Any(b => PairKey(b) == PairKey(p)));
+            }
+
+            if (pick < 0)
+            {
+                pick = 0;
+            }
+        }
+        else if (want != _mood && _slot >= 0)
+        {
+            // Mood flips keep the song and change the arrangement when a pair exists.
+            List<string> from = _mood == Mood.Battle ? _battle : _explore;
             string key = PairKey(_slot < from.Count ? from[_slot] : "");
             pick = pool.FindIndex(p => PairKey(p) == key);
             if (pick < 0)
@@ -191,13 +236,13 @@ public sealed class MusicDirector : IDisposable
         }
         else
         {
-            pick = _slot < 0 ? Math.Abs(Environment.TickCount / 1000) % pool.Count : (_slot + 1) % pool.Count;
+            pick = _slot < 0 ? 0 : (_slot + 1) % pool.Count;
         }
 
         _slot = pick;
-        _decodingPath = pool[pick];
-        _decodingBattle = battle;
-        string path = _decodingPath;
+        _decodingMood = want;
+        _decodingLoop = want == Mood.Title;
+        string path = pool[pick];
         _decoding = Task.Run(() => Decode(path));
     }
 
