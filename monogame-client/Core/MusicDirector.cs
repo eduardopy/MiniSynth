@@ -1,0 +1,155 @@
+using Microsoft.Xna.Framework.Media;
+
+namespace LanternFlight.MonoGame.Core;
+
+/// <summary>
+/// Plays the user's own music from a local, gitignored <c>music/</c> folder next to the
+/// exe (drop .ogg/.mp3 files in; nothing is bundled with the repo). Files whose names
+/// contain "explore" and "battle" are treated as paired moods - the director keeps an
+/// explore track running between fights and switches to a battle track when shooting
+/// starts, FTL-style. No files, no music; the game never depends on it.
+/// </summary>
+public sealed class MusicDirector : IDisposable
+{
+    private readonly List<(Song Song, string Name)> _explore = [];
+    private readonly List<(Song Song, string Name)> _battle = [];
+    private readonly SimulationHost _host;
+    private bool _inBattle;
+    private int _slot = -1;
+    private float _retry;
+
+    private MusicDirector(SimulationHost host)
+    {
+        _host = host;
+    }
+
+    public static MusicDirector? TryCreate(SimulationHost host)
+    {
+        try
+        {
+            string dir = Path.Combine(AppContext.BaseDirectory, "music");
+            if (!Directory.Exists(dir))
+            {
+                dir = Path.Combine(Environment.CurrentDirectory, "music");
+            }
+
+            if (!Directory.Exists(dir))
+            {
+                return null;
+            }
+
+            var director = new MusicDirector(host);
+            foreach (string file in Directory.EnumerateFiles(dir)
+                .Where(f => Path.GetExtension(f).ToLowerInvariant() is ".ogg" or ".mp3" or ".wma")
+                .OrderBy(f => f, StringComparer.OrdinalIgnoreCase))
+            {
+                string name = Path.GetFileNameWithoutExtension(file);
+                try
+                {
+                    Song song = Song.FromUri(name, new Uri(Path.GetFullPath(file)));
+                    if (name.Contains("battle", StringComparison.OrdinalIgnoreCase))
+                    {
+                        director._battle.Add((song, name));
+                    }
+                    else
+                    {
+                        director._explore.Add((song, name));
+                    }
+                }
+                catch
+                {
+                    // One bad file never silences the rest.
+                }
+            }
+
+            if (director._explore.Count == 0 && director._battle.Count == 0)
+            {
+                return null;
+            }
+
+            MediaPlayer.Volume = 0.45f;
+            MediaPlayer.IsRepeating = false;
+            return director;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public void Update(float dt)
+    {
+        _retry -= dt;
+        if (_retry > 0f)
+        {
+            return;
+        }
+
+        _retry = 0.5f;
+        bool battle = _host.State.Phase == GamePhase.Combat && _host.State.Enemy is not null;
+        bool trackEnded = MediaPlayer.State != MediaState.Playing;
+
+        if (battle == _inBattle && !trackEnded && _slot >= 0)
+        {
+            return;
+        }
+
+        // Pick the matching mood; prefer the paired variant of the current track
+        // ("..._Explore" <-> "..._Battle") so a fight changes the arrangement, not the song.
+        List<(Song Song, string Name)> pool = battle && _battle.Count > 0 ? _battle
+            : _explore.Count > 0 ? _explore : _battle;
+        if (pool.Count == 0)
+        {
+            return;
+        }
+
+        int pick;
+        if (battle != _inBattle && _slot >= 0)
+        {
+            List<(Song Song, string Name)> from = _inBattle ? _battle : _explore;
+            string current = _slot < from.Count ? from[_slot].Name : "";
+            string baseName = current
+                .Replace("explore", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("battle", "", StringComparison.OrdinalIgnoreCase);
+            pick = pool.FindIndex(t =>
+                t.Name.Replace("explore", "", StringComparison.OrdinalIgnoreCase)
+                    .Replace("battle", "", StringComparison.OrdinalIgnoreCase)
+                    .Equals(baseName, StringComparison.OrdinalIgnoreCase));
+            if (pick < 0)
+            {
+                pick = (_slot + 1) % pool.Count;
+            }
+        }
+        else
+        {
+            pick = trackEnded || _slot < 0 ? Math.Abs(Environment.TickCount / 1000) % pool.Count : _slot;
+        }
+
+        try
+        {
+            MediaPlayer.Play(pool[pick].Song);
+            _slot = pick;
+            _inBattle = battle;
+        }
+        catch
+        {
+            _slot = -1;
+        }
+    }
+
+    public void Dispose()
+    {
+        try
+        {
+            MediaPlayer.Stop();
+        }
+        catch
+        {
+        }
+
+        foreach ((Song song, _) in _explore.Concat(_battle))
+        {
+            song.Dispose();
+        }
+    }
+}
