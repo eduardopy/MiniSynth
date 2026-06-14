@@ -27,6 +27,15 @@ public sealed class SoundDirector
     private readonly SoundEffect _heavySwitch;
     private readonly SoundEffect _retune;
     private readonly SoundEffect _hailSting;
+    private readonly SoundEffect _teletype;
+    private readonly SoundEffect _commSquawk;
+
+    // The bed: continuous loops under everything, their volume riding the state.
+    private readonly SoundEffectInstance? _engineHum;
+    private readonly SoundEffectInstance? _crtWhine;
+    private bool _bedStarted;
+    private float _engineVol;
+    private float _whineVol;
 
     private int _lastPulseId;
     private GamePhase _previousPhase;
@@ -36,6 +45,7 @@ public sealed class SoundDirector
     private bool _previousFleeing;
     private int _previousIntruders;
     private bool _previousHail;
+    private int _previousCommSerial;
 
     private SoundDirector(SimulationHost host)
     {
@@ -68,6 +78,43 @@ public sealed class SoundDirector
         _hailSting = Synth(0.42f, t =>
             Sine(t, t < 0.14f ? 622f : t < 0.27f ? 466f : 622f) * Decay(t % 0.14f, 0.15f) * 0.4f +
             Noise(t) * 0.05f);
+
+        // The teletype: a short clatter of struck keys as the dispatch prints.
+        _teletype = Synth(0.46f, t =>
+        {
+            float strike = t % 0.052f;
+            return (Sine(t, 1900f) * 0.5f + Noise(t) * 0.5f) * Decay(strike, 0.014f) * 0.4f;
+        });
+
+        // The comm squawk: a contact opening the channel, static breaking into a chirp.
+        _commSquawk = Synth(0.16f, t =>
+            Noise(t) * 0.4f * Decay(t, 0.05f) +
+            Sine(t, t < 0.06f ? 0f : 880f) * Decay(t % 0.05f, 0.06f) * 0.3f);
+
+        // The looping bed. Buffers are whole numbers of periods at the sample rate so
+        // the loop point never clicks: 60Hz fundamental and 8kHz whine both divide 0.5s.
+        SoundEffect engine = Synth(0.5f, t =>
+            (Sine(t, 60f) * 0.6f + Sine(t, 120f) * 0.28f + Sine(t, 180f) * 0.14f) * 0.5f +
+            Noise(t) * 0.08f);
+        SoundEffect whine = Synth(0.5f, t => Sine(t, 8000f) * 0.5f + Sine(t, 60f) * 0.2f);
+
+        _engineHum = TryLoop(engine);
+        _crtWhine = TryLoop(whine);
+    }
+
+    private static SoundEffectInstance? TryLoop(SoundEffect effect)
+    {
+        try
+        {
+            SoundEffectInstance instance = effect.CreateInstance();
+            instance.IsLooped = true;
+            instance.Volume = 0f;
+            return instance;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static SoundDirector? TryCreate(SimulationHost host)
@@ -100,9 +147,28 @@ public sealed class SoundDirector
         Play(_retune, 0.32f);
     }
 
+    /// <summary>The dispatch printing: a clatter of struck keys. Called when the wire is answered.</summary>
+    public void PlayTeletype()
+    {
+        Play(_teletype, 0.4f);
+    }
+
     public void Update()
     {
         RunState state = _host.State;
+
+        UpdateBed(state);
+
+        // The comm chip opening: a squawk through static, pitched up for your own
+        // crew (the friendly channel reads bright), down for the contact.
+        if (state.CommSerial != _previousCommSerial)
+        {
+            _previousCommSerial = state.CommSerial;
+            if (state.CommSerial > 0)
+            {
+                Play(_commSquawk, 0.4f, state.CommFriendly ? 0.25f : -0.2f);
+            }
+        }
 
         foreach (CombatPulse pulse in _host.Pulses)
         {
@@ -184,6 +250,85 @@ public sealed class SoundDirector
         {
             _previousBeaconIndex = state.BeaconIndex;
             Play(_jump, 0.40f);
+        }
+    }
+
+    /// <summary>
+    /// The ambient bed under the desk: a low engine hum that swells in a fight and a
+    /// hard burn, and a faint CRT whine while the tubes are lit. Silent in the yard
+    /// and on the end cards. Volumes are eased so nothing snaps on or off.
+    /// </summary>
+    private void UpdateBed(RunState state)
+    {
+        if (_engineHum is null && _crtWhine is null)
+        {
+            return;
+        }
+
+        if (!_bedStarted)
+        {
+            _bedStarted = true;
+            TryStartLoop(_engineHum);
+            TryStartLoop(_crtWhine);
+        }
+
+        bool aboard = state.Phase is GamePhase.Combat or GamePhase.Event or GamePhase.Map or GamePhase.Reward;
+
+        // Engine hum: a quiet always-on idle that opens up in combat and a hard burn.
+        float engineTarget = 0f;
+        if (aboard)
+        {
+            engineTarget = 0.05f;
+            if (state.Phase == GamePhase.Combat)
+            {
+                engineTarget = 0.09f;
+            }
+
+            if (_host.Sim.HardBurnActive)
+            {
+                engineTarget += 0.06f;
+            }
+
+            if (state.FuelDumpRangeTimer > 0f)
+            {
+                engineTarget += 0.04f;
+            }
+        }
+
+        float whineTarget = aboard ? 0.018f : 0f;
+
+        _engineVol += (engineTarget - _engineVol) * 0.05f;
+        _whineVol += (whineTarget - _whineVol) * 0.05f;
+        SetLoopVolume(_engineHum, _engineVol);
+        SetLoopVolume(_crtWhine, _whineVol);
+    }
+
+    private static void TryStartLoop(SoundEffectInstance? instance)
+    {
+        try
+        {
+            instance?.Play();
+        }
+        catch
+        {
+            // A backend that refuses the loop just stays silent.
+        }
+    }
+
+    private static void SetLoopVolume(SoundEffectInstance? instance, float volume)
+    {
+        if (instance is null)
+        {
+            return;
+        }
+
+        try
+        {
+            instance.Volume = Math.Clamp(volume, 0f, 1f);
+        }
+        catch
+        {
+            // Ignore: volume control is best-effort.
         }
     }
 
