@@ -30,12 +30,11 @@ public sealed class SoundDirector
     private readonly SoundEffect _teletype;
     private readonly SoundEffect _commSquawk;
 
-    // The bed: continuous loops under everything, their volume riding the state.
+    // The bed: a low engine rumble under everything, its volume riding the state.
+    // (The CRT whine was removed - an 8kHz tone just read as a piercing whine.)
     private readonly SoundEffectInstance? _engineHum;
-    private readonly SoundEffectInstance? _crtWhine;
     private bool _bedStarted;
     private float _engineVol;
-    private float _whineVol;
 
     private int _lastPulseId;
     private GamePhase _previousPhase;
@@ -91,15 +90,14 @@ public sealed class SoundDirector
             Noise(t) * 0.4f * Decay(t, 0.05f) +
             Sine(t, t < 0.06f ? 0f : 880f) * Decay(t % 0.05f, 0.06f) * 0.3f);
 
-        // The looping bed. Buffers are whole numbers of periods at the sample rate so
-        // the loop point never clicks: 60Hz fundamental and 8kHz whine both divide 0.5s.
+        // The looping engine rumble. A whole number of periods at the sample rate so the
+        // loop point never clicks (60Hz divides 0.5s). Deliberately LOW - a felt rumble,
+        // no high partials, so it never reads as a whine.
         SoundEffect engine = Synth(0.5f, t =>
-            (Sine(t, 60f) * 0.6f + Sine(t, 120f) * 0.28f + Sine(t, 180f) * 0.14f) * 0.5f +
-            Noise(t) * 0.08f);
-        SoundEffect whine = Synth(0.5f, t => Sine(t, 8000f) * 0.5f + Sine(t, 60f) * 0.2f);
+            (Sine(t, 55f) * 0.62f + Sine(t, 110f) * 0.26f) * 0.5f +
+            Noise(t) * 0.05f);
 
         _engineHum = TryLoop(engine);
-        _crtWhine = TryLoop(whine);
     }
 
     private static SoundEffectInstance? TryLoop(SoundEffect effect)
@@ -254,13 +252,13 @@ public sealed class SoundDirector
     }
 
     /// <summary>
-    /// The ambient bed under the desk: a low engine hum that swells in a fight and a
-    /// hard burn, and a faint CRT whine while the tubes are lit. Silent in the yard
-    /// and on the end cards. Volumes are eased so nothing snaps on or off.
+    /// The ambient bed under the desk: a low engine rumble that swells a little in a
+    /// fight and a hard burn. Silent in the yard and on the end cards. Volumes are
+    /// eased so nothing snaps on or off. Kept quiet and low - presence, not noise.
     /// </summary>
     private void UpdateBed(RunState state)
     {
-        if (_engineHum is null && _crtWhine is null)
+        if (_engineHum is null)
         {
             return;
         }
@@ -269,38 +267,33 @@ public sealed class SoundDirector
         {
             _bedStarted = true;
             TryStartLoop(_engineHum);
-            TryStartLoop(_crtWhine);
         }
 
         bool aboard = state.Phase is GamePhase.Combat or GamePhase.Event or GamePhase.Map or GamePhase.Reward;
 
-        // Engine hum: a quiet always-on idle that opens up in combat and a hard burn.
+        // A faint always-on idle that opens up a touch in combat and a hard burn.
         float engineTarget = 0f;
         if (aboard)
         {
-            engineTarget = 0.05f;
+            engineTarget = 0.03f;
             if (state.Phase == GamePhase.Combat)
             {
-                engineTarget = 0.09f;
+                engineTarget = 0.055f;
             }
 
             if (_host.Sim.HardBurnActive)
             {
-                engineTarget += 0.06f;
+                engineTarget += 0.04f;
             }
 
             if (state.FuelDumpRangeTimer > 0f)
             {
-                engineTarget += 0.04f;
+                engineTarget += 0.03f;
             }
         }
 
-        float whineTarget = aboard ? 0.018f : 0f;
-
         _engineVol += (engineTarget - _engineVol) * 0.05f;
-        _whineVol += (whineTarget - _whineVol) * 0.05f;
         SetLoopVolume(_engineHum, _engineVol);
-        SetLoopVolume(_crtWhine, _whineVol);
     }
 
     private static void TryStartLoop(SoundEffectInstance? instance)
