@@ -18,6 +18,22 @@ public sealed class SoundDirector
     private readonly SoundEffect _enemyFire;
     private readonly SoundEffect _impactEnemy;
     private readonly SoundEffect _impactShip;
+
+    // Per-weapon-family voices, so each weapon sounds like itself. Laser (and any non-weapon
+    // pulse) falls back to the generic _playerFire/_enemyFire pew above. Enemy fire reuses the
+    // same timbres pitched down at the call site, so the bank stays small.
+    private readonly SoundEffect _fireBeam;
+    private readonly SoundEffect _fireIon;
+    private readonly SoundEffect _fireFire;
+    private readonly SoundEffect _fireFlak;
+    private readonly SoundEffect _fireKinetic;
+    private readonly SoundEffect _fireMissile;
+    private readonly SoundEffect _firePike;
+    private readonly SoundEffect _impactShield;
+    private readonly SoundEffect _impactBoom;
+    private readonly SoundEffect _impactIonHit;
+    private readonly SoundEffect _impactFireHit;
+
     private readonly SoundEffect _lockAlarm;
     private readonly SoundEffect _pauseTick;
     private readonly SoundEffect _jump;
@@ -61,6 +77,37 @@ public sealed class SoundDirector
         _enemyFire = Synth(0.12f, t => Saw(t, Sweep(t, 0.12f, 520f, 190f)) * Decay(t, 0.12f) * 0.6f);
         _impactEnemy = Synth(0.09f, t => (Noise(t) * 0.55f + Sine(t, 190f) * 0.5f) * Decay(t, 0.09f));
         _impactShip = Synth(0.16f, t => (Noise(t) * 0.4f + Sine(t, 105f) * 0.75f) * Decay(t, 0.16f));
+
+        // The weapon families. Beam = a sustained electric sear (two near-frequencies beating);
+        // ion = a stuttering blue zap; fire = an incendiary whoosh; flak = a gravelly scatter of
+        // pops; kinetic = a heavy down-thumping slug; missile = a launch whoosh (the boom is its
+        // impact); pike = a thin high pierce. All categorically distinct - tune the mix by ear.
+        _fireBeam = Synth(0.30f, t =>
+            (Sine(t, 1280f) * 0.34f + Sine(t, 1288f) * 0.30f + Noise(t) * 0.10f) * Attack(t, 0.04f) * (0.55f + 0.45f * Decay(t, 0.30f)));
+        _fireIon = Synth(0.20f, t =>
+            (Square(t, t % 0.018f < 0.009f ? 880f : 1320f) * 0.26f + Noise(t) * 0.30f) * Decay(t, 0.20f));
+        _fireFire = Synth(0.26f, t =>
+            (Noise(t) * 0.5f * Attack(t, 0.05f) + Sine(t, 150f) * 0.3f) * Decay(t, 0.26f));
+        _fireFlak = Synth(0.18f, t =>
+            Noise(t) * 0.5f * Decay(t % 0.028f, 0.028f) * Decay(t, 0.18f) + Sine(t, 240f) * 0.15f * Decay(t, 0.06f));
+        _fireKinetic = Synth(0.14f, t =>
+            (Sine(t, Sweep(t, 0.14f, 260f, 90f)) * 0.7f + Noise(t) * 0.3f * Decay(t, 0.05f)) * Decay(t, 0.14f));
+        _fireMissile = Synth(0.24f, t =>
+            (Noise(t) * 0.32f + Sine(t, Sweep(t, 0.24f, 200f, 520f)) * 0.3f) * Attack(t, 0.03f) * Decay(t, 0.24f));
+        _firePike = Synth(0.09f, t =>
+            Sine(t, Sweep(t, 0.09f, 1900f, 720f)) * 0.4f * Decay(t, 0.09f));
+
+        // Impacts that read the weapon: a shield layer pops with a bright rising ring; a heavy
+        // round (missile/bomb/kinetic) lands a low boom; ion settles into an electric zap; fire
+        // ignites with a crackling whoosh. Everything else uses the generic thud above.
+        _impactShield = Synth(0.16f, t =>
+            Sine(t, Sweep(t, 0.16f, 720f, 1160f)) * 0.4f * Decay(t, 0.16f) + Noise(t) * 0.08f * Decay(t, 0.05f));
+        _impactBoom = Synth(0.34f, t =>
+            (Noise(t) * 0.6f + Sine(t, Sweep(t, 0.34f, 150f, 48f)) * 0.6f) * Decay(t, 0.34f));
+        _impactIonHit = Synth(0.14f, t =>
+            (Square(t, 1400f) * 0.18f + Noise(t) * 0.32f) * Decay(t, 0.14f));
+        _impactFireHit = Synth(0.22f, t =>
+            (Noise(t) * 0.4f + Sine(t, 120f) * 0.3f) * Decay(t, 0.22f));
         _lockAlarm = Synth(0.30f, t => Square(t, t % 0.15f < 0.075f ? 760f : 580f) * 0.25f * Attack(t, 0.02f));
         _pauseTick = Synth(0.05f, t => Sine(t, 1350f) * Decay(t, 0.05f) * 0.35f);
         _jump = Synth(0.32f, t => (Sine(t, Sweep(t, 0.32f, 180f, 860f)) * 0.6f + Noise(t) * 0.18f) * Decay(t, 0.32f));
@@ -226,14 +273,16 @@ public sealed class SoundDirector
             if (pulse.Id > _lastPulseId)
             {
                 _lastPulseId = pulse.Id;
-                float pitch = (pulse.Shot % 3 - 1) * 0.08f;
-                Play(pulse.FromEnemy ? _enemyFire : _playerFire, 0.30f, pitch);
+                // A small per-shot detune spreads a volley; enemy fire sits a touch lower than yours.
+                float pitch = (pulse.Shot % 3 - 1) * 0.06f + (pulse.FromEnemy ? -0.18f : 0.04f);
+                Play(FireVoice(pulse.Kind, pulse.FromEnemy), 0.28f, Math.Clamp(pitch, -1f, 1f));
             }
 
             if (!pulse.ImpactPlayed && pulse.Age >= 0.16f)
             {
                 pulse.ImpactPlayed = true;
-                Play(pulse.FromEnemy ? _impactShip : _impactEnemy, 0.38f);
+                (SoundEffect snd, float vol) = ImpactVoice(pulse.Kind, pulse.TargetKey, pulse.FromEnemy);
+                Play(snd, vol, pulse.FromEnemy ? -0.12f : 0f);
             }
         }
 
@@ -388,6 +437,38 @@ public sealed class SoundDirector
         {
             // A failed one-shot must never take the frame down.
         }
+    }
+
+    /// <summary>The fire voice for a weapon family. Laser and any non-weapon pulse
+    /// (boarders/hazard/stress) fall back to the generic pew, which is itself a laser.</summary>
+    private SoundEffect FireVoice(string kind, bool fromEnemy) => kind switch
+    {
+        "beam" => _fireBeam,
+        "ion" => _fireIon,
+        "fire" => _fireFire,
+        "flak" => _fireFlak,
+        "kinetic" => _fireKinetic,
+        "pike" => _firePike,
+        "missile" or "bomb" => _fireMissile,
+        _ => fromEnemy ? _enemyFire : _playerFire,
+    };
+
+    /// <summary>The impact voice. A shield layer popping rings the same whatever struck it; on a
+    /// hull/room the weapon family colours the hit (heavy boom, ion zap, fire crackle, else a thud).</summary>
+    private (SoundEffect snd, float vol) ImpactVoice(string kind, string targetKey, bool fromEnemy)
+    {
+        if (targetKey == "shield-bubble")
+        {
+            return (_impactShield, 0.30f);
+        }
+
+        return kind switch
+        {
+            "missile" or "bomb" or "kinetic" => (_impactBoom, 0.42f),
+            "ion" => (_impactIonHit, 0.30f),
+            "fire" => (_impactFireHit, 0.34f),
+            _ => (fromEnemy ? _impactShip : _impactEnemy, 0.38f),
+        };
     }
 
     // ----- synthesis -----
