@@ -29,6 +29,8 @@ public sealed class SoundDirector
     private readonly SoundEffect _hailSting;
     private readonly SoundEffect _teletype;
     private readonly SoundEffect _commSquawk;
+    private readonly SoundEffect _crewWound;
+    private readonly SoundEffect _crewDown;
 
     // The bed: a low engine rumble under everything, its volume riding the state.
     // (The CRT whine was removed - an 8kHz tone just read as a piercing whine.)
@@ -45,6 +47,8 @@ public sealed class SoundDirector
     private int _previousIntruders;
     private bool _previousHail;
     private int _previousCommSerial;
+    private int _livingCrew = -1;
+    private HashSet<string> _lowCrew = new();
 
     private SoundDirector(SimulationHost host)
     {
@@ -89,6 +93,12 @@ public sealed class SoundDirector
         _commSquawk = Synth(0.16f, t =>
             Noise(t) * 0.4f * Decay(t, 0.05f) +
             Sine(t, t < 0.06f ? 0f : 880f) * Decay(t % 0.05f, 0.06f) * 0.3f);
+
+        // A hand taking a bad wound: a short low grunt of effort. A hand going down: a somber falling tone.
+        _crewWound = Synth(0.16f, t => (Sine(t, Sweep(t, 0.16f, 430f, 250f)) * 0.4f + Noise(t) * 0.22f) * Decay(t, 0.16f));
+        _crewDown = Synth(0.7f, t =>
+            (Sine(t, Sweep(t, 0.7f, 300f, 110f)) * 0.5f + Sine(t, Sweep(t, 0.7f, 150f, 55f)) * 0.3f) * Decay(t, 0.7f) +
+            Noise(t) * 0.12f * Decay(t, 0.14f));
 
         // The looping engine rumble. A whole number of periods at the sample rate so the
         // loop point never clicks (60Hz divides 0.5s). Deliberately LOW - a felt rumble,
@@ -167,6 +177,49 @@ public sealed class SoundDirector
                 Play(_commSquawk, 0.4f, state.CommFriendly ? 0.25f : -0.2f);
             }
         }
+
+        // Your crew taking wounds and going down: a soft cry the first time a hand crosses into a dangerous
+        // wound, and a somber tone whenever the living headcount drops. Boarders aboard the enemy count as yours.
+        int living = 0;
+        var lowNow = new HashSet<string>();
+        void ScanCrew(CrewRuntime c)
+        {
+            if (c.Hp <= 0)
+            {
+                return;
+            }
+
+            living++;
+            if (c.MaxHp > 0 && c.Hp <= (int)MathF.Ceiling(c.MaxHp * 0.4f))
+            {
+                lowNow.Add(c.Id);
+                if (!_lowCrew.Contains(c.Id))
+                {
+                    Play(_crewWound, 0.28f);
+                }
+            }
+        }
+
+        if (state.Ship != null)
+        {
+            foreach (CrewRuntime c in state.Ship.Crew)
+            {
+                ScanCrew(c);
+            }
+        }
+
+        foreach (BoarderRuntime b in state.Boarders)
+        {
+            ScanCrew(b.Crew);
+        }
+
+        if (_livingCrew >= 0 && living < _livingCrew)
+        {
+            Play(_crewDown, 0.5f);
+        }
+
+        _livingCrew = living;
+        _lowCrew = lowNow;
 
         foreach (CombatPulse pulse in _host.Pulses)
         {
