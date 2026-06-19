@@ -114,19 +114,36 @@ public sealed class SoundDirector
         // ion = a stuttering blue zap; fire = an incendiary whoosh; flak = a gravelly scatter of
         // pops; kinetic = a heavy down-thumping slug; missile = a launch whoosh (the boom is its
         // impact); pike = a thin high pierce. All categorically distinct - tune the mix by ear.
-        // Beam = a sustained electric sear, dropped an octave to a LOW smooth register (no shrill top) so it
-        // sits clearly apart from the lasers; dry-ish so it doesn't wash in.
-        _fireBeam = ToEffect(Reverb(Render(0.30f, t =>
-            (Sine(t, 620f) * 0.34f + Sine(t, 626f) * 0.28f + Sine(t, 1252f) * 0.07f + Noise(t) * 0.04f)
-            * Attack(t, 0.05f) * (0.6f + 0.4f * Decay(t, 0.30f))), 0.10f, 0.12f, 0.9f));
+        // Beam = a sustained energy sear: a clean phase-accurate harmonic stack with a gentle vibrato for life
+        // (no beating, no reverb-comb ringing — both made the old one buzz), with a faint airy shimmer on top.
+        float[] beam = RenderTone(0.30f,
+            t => 540f + 5f * MathF.Sin(t * 34f),
+            t => Attack(t, 0.05f) * (0.7f + 0.3f * Decay(t, 0.30f)),
+            (ph, t) => MathF.Sin(ph) * 0.42f + MathF.Sin(ph * 2f) * 0.13f + MathF.Sin(ph * 3f) * 0.06f);
+        float[] beamShimmer = Render(0.30f, t => Noise(t));
+        LowPass(beamShimmer, 3200f, 2);
+        for (int i = 0; i < beam.Length; i++)
+        {
+            beam[i] += beamShimmer[i] * 0.05f * Decay(i / (float)SampleRate, 0.30f);
+        }
+
+        _fireBeam = ToEffect(beam);
         // Ion = an electric warble with a SOFT pulse (no hard stutter) in a distinct mid register.
         _fireIon = ToEffect(Reverb(RenderTone(0.22f,
             t => 760f + 300f * MathF.Sin(t * 90f),
             t => Decay(t, 0.22f) * (0.7f + 0.3f * MathF.Sin(t * 220f)),
             (ph, t) => MathF.Sin(ph) * 0.46f + MathF.Sin(ph * 2f) * 0.12f + Noise(t) * 0.08f), 0.12f, 0.20f, 0.8f));
-        // Fire = an incendiary whoosh (44k smooths the noise).
-        _fireFire = Synth(0.26f, t =>
-            (Noise(t) * 0.5f * Attack(t, 0.05f) + Sine(t, 150f) * 0.3f) * Decay(t, 0.26f));
+        // Fire = an incendiary whoosh: LOW-PASSED noise (soft air, not harsh static) swelling over a warm body.
+        float[] fire = Render(0.30f, t => Noise(t));
+        LowPass(fire, 1900f, 2);
+        for (int i = 0; i < fire.Length; i++)
+        {
+            float ft = i / (float)SampleRate;
+            fire[i] = fire[i] * 1.7f * Attack(ft, 0.06f) * Decay(ft, 0.30f) + Sine(ft, 96f) * 0.22f * Decay(ft, 0.30f);
+        }
+
+        SoftClip(fire, 1.2f);
+        _fireFire = ToEffect(fire);
         // Flak = a gravelly scatter of pops.
         _fireFlak = Synth(0.18f, t =>
             Noise(t) * 0.5f * Decay(t % 0.028f, 0.028f) * Decay(t, 0.18f) + Sine(t, 240f) * 0.15f * Decay(t, 0.06f));
@@ -228,7 +245,19 @@ public sealed class SoundDirector
         _barkHuman = Synth(0.14f, t => Sine(t, Sweep(t, 0.14f, 320f, 280f)) * 0.4f * Decay(t, 0.14f) * Attack(t, 0.01f) + Noise(t) * 0.03f);
         _barkEngi = Synth(0.16f, t => Square(t, t % 0.05f < 0.025f ? 1200f : 1600f) * 0.18f * Decay(t % 0.05f, 0.05f) * Decay(t, 0.16f));
         _barkMantis = Synth(0.15f, t => Noise(t) * 0.4f * Decay(t % 0.012f, 0.012f) * Decay(t, 0.15f) + Sine(t, 900f) * 0.08f * Decay(t, 0.15f));
-        _barkRock = Synth(0.20f, t => (Sine(t, Sweep(t, 0.20f, 150f, 95f)) * 0.5f + Noise(t) * 0.18f) * Decay(t, 0.20f) * Attack(t, 0.02f));
+        float[] rock = RenderTone(0.20f,
+            t => 150f - 55f * Attack(t, 0.20f),
+            t => Attack(t, 0.02f) * Decay(t, 0.20f),
+            (ph, t) => MathF.Sin(ph) * 0.5f + MathF.Sin(ph * 1.5f) * 0.12f);
+        float[] gravel = Render(0.20f, t => Noise(t));
+        LowPass(gravel, 700f, 2);
+        for (int i = 0; i < rock.Length; i++)
+        {
+            rock[i] += gravel[i] * 0.4f * Decay(i / (float)SampleRate, 0.20f);
+        }
+
+        SoftClip(rock, 1.3f);
+        _barkRock = ToEffect(rock);
         _barkZoltan = Synth(0.18f, t => (Sine(t, 1320f) * 0.3f + Sine(t, 1980f) * 0.16f) * Decay(t, 0.18f) * Attack(t, 0.005f));
 
         // The looping engine rumble. A whole number of periods at the sample rate so the
@@ -727,6 +756,24 @@ public sealed class SoundDirector
         }
     }
 
+    /// <summary>One-pole low-pass (run <paramref name="passes"/> times for a steeper slope). Turns harsh white
+    /// noise into soft "air" — a whoosh or a rumble — instead of digital static. cutoff in Hz.</summary>
+    private static void LowPass(float[] buf, float cutoffHz, int passes = 1)
+    {
+        float dt = 1f / SampleRate;
+        float rc = 1f / (MathF.Tau * cutoffHz);
+        float a = dt / (rc + dt);
+        for (int p = 0; p < passes; p++)
+        {
+            float prev = 0f;
+            for (int i = 0; i < buf.Length; i++)
+            {
+                prev += a * (buf[i] - prev);
+                buf[i] = prev;
+            }
+        }
+    }
+
     /// <summary>Add <paramref name="src"/> into <paramref name="dst"/> at a sample offset (e.g. layering a crisp
     /// attack tick over a tone). Only the overlapping region is written.</summary>
     private static void MixInto(float[] dst, float[] src, int offset, float gain)
@@ -819,12 +866,18 @@ public sealed class SoundDirector
     }
 
     /// <summary>Deterministic white noise (hash of the sample index).</summary>
+    /// <summary>White noise: a hash of the sample's FLOAT BITS, not an integer recovered from t. The old version
+    /// did <c>(uint)(t * SampleRate)</c>, but that round-trip lost float precision and made the noise repeat and
+    /// skip samples — a patterned buzz, not clean hiss. Hashing the bits gives a fresh, full-range value every
+    /// sample. This was the main source of the "dirty" sound.</summary>
     private static float Noise(float t)
     {
-        uint x = (uint)(t * SampleRate);
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        return (x & 0xFFFF) / 32768f - 1f;
+        uint x = BitConverter.SingleToUInt32Bits(t);
+        x ^= 0x9E3779B9u;
+        x *= 0x85EBCA6Bu;
+        x ^= x >> 13;
+        x *= 0xC2B2AE35u;
+        x ^= x >> 16;
+        return (int)x * (1f / 2147483648f);
     }
 }
