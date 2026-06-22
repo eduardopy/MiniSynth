@@ -575,27 +575,22 @@ public sealed class SoundDirector
             TryStartLoop(_engineHum);
         }
 
-        bool aboard = state.Phase is GamePhase.Combat or GamePhase.Event or GamePhase.Map or GamePhase.Reward;
-
-        // A faint always-on idle that opens up a touch in combat and a hard burn.
+        // No always-on idle: a quiet cabin stays quiet. The engine bed rises only when the drive is
+        // actually working — a fight, a hard burn, or a fuel-dump sprint — and decays back to silence.
         float engineTarget = 0f;
-        if (aboard)
+        if (state.Phase == GamePhase.Combat)
         {
-            engineTarget = 0.03f;
-            if (state.Phase == GamePhase.Combat)
-            {
-                engineTarget = 0.055f;
-            }
+            engineTarget = 0.055f;
+        }
 
-            if (_host.Sim.HardBurnActive)
-            {
-                engineTarget += 0.04f;
-            }
+        if (_host.Sim.HardBurnActive)
+        {
+            engineTarget += 0.04f;
+        }
 
-            if (state.FuelDumpRangeTimer > 0f)
-            {
-                engineTarget += 0.03f;
-            }
+        if (state.FuelDumpRangeTimer > 0f)
+        {
+            engineTarget += 0.03f;
         }
 
         _engineVol += (engineTarget - _engineVol) * 0.05f;
