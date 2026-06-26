@@ -216,14 +216,7 @@ public sealed class SoundDirector
         _barkRock = ToEffect(BarkRock());
         _barkZoltan = ToEffect(BarkZoltan());
 
-        // The looping engine rumble. A whole number of periods at the sample rate so the
-        // loop point never clicks (60Hz divides 0.5s). Deliberately LOW - a felt rumble,
-        // no high partials, so it never reads as a whine.
-        SoundEffect engine = Synth(0.5f, t =>
-            (Sine(t, 55f) * 0.62f + Sine(t, 110f) * 0.26f) * 0.5f +
-            Noise(t) * 0.05f);
-
-        _engineHum = TryLoop(engine);
+        _engineHum = TryLoop(ToEffect(EngineBed()));
     }
 
     private static SoundEffectInstance? TryLoop(SoundEffect effect)
@@ -1229,6 +1222,23 @@ public sealed class SoundDirector
         float[] mix = Reverb(outBuf, 0.18f, 0.22f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
     }
 
+    /// <summary>The looping engine rumble — richer now: a slow 0.5 Hz BEAT between two near sub-tones (55/55.5 Hz)
+    /// for a living, breathing movement, with an octave + a fifth for warmth and a hair of upper body. A 2 s loop
+    /// where every partial completes a whole number of cycles (and the swell LFO one full cycle), so the seam is
+    /// mathematically click-free. No raw noise (it can't loop seamlessly) and nothing above 220 Hz — still
+    /// deliberately LOW and felt, never a whine. tanh glues it; the limiter keeps the sub from clipping.</summary>
+    private static float[] EngineBed()
+    {
+        float[] engine = Render(2.0f, t =>
+            (Sine(t, 55f) * 0.55f + Sine(t, 55.5f) * 0.40f          // the slow beat = gentle movement
+             + Sine(t, 110f) * 0.18f + Sine(t, 82.5f) * 0.10f       // octave + a fifth for warmth
+             + Sine(t, 220f) * 0.04f)                               // a hair of upper body
+            * (0.9f + 0.1f * Sine(t, 0.5f)));                       // a slow seamless swell
+        SoftClip(engine, 1.2f);
+        Limit(engine, 0.85f);
+        return engine;
+    }
+
     // ===== ALARMS + ATMOSPHERE (each alarm its own personality; the air whooshes voice a room venting vs. filling) =====
 
     /// <summary>Fire alarm: an urgent, bright, fast two-tone klaxon (9 Hz alternation) with a noise edge — hot + immediate.</summary>
@@ -1531,6 +1541,7 @@ public sealed class SoundDirector
             // alarms + atmosphere
             ("alarm-fire", AlarmFire()), ("alarm-lowhull", AlarmLowHull()), ("alarm-boarders", AlarmBoarders()),
             ("alarm-poison", AlarmPoison()), ("air-vent", AirVent()), ("air-fill", AirFill()),
+            ("engine-bed", EngineBed()),
         };
         foreach ((string name, float[] buf) in items)
         {
