@@ -33,11 +33,15 @@ public sealed class SoundDirector
     private readonly SoundEffect _impactBoom;
     private readonly SoundEffect _impactIonHit;
     private readonly SoundEffect _impactFireHit;
+    private readonly SoundEffect _impactFlak;       // a flak/scatter round landing: a crack + a mid debris burst
+    private readonly SoundEffect _shipExplode;      // a ship breaking up: the big layered debris-heavy explosion (a real kill only)
 
     private readonly SoundEffect _lockAlarm;
     private readonly SoundEffect _pauseTick;
     private readonly SoundEffect _jump;
     private readonly SoundEffect _jumpPull;
+    private readonly SoundEffect _jumpReady;     // the FTL "you're cleared to jump" bell (matched to FTL's bell.ogg)
+    private readonly SoundEffect _weaponReady;   // a weapon finishing its charge — a short rising ready-chime
     private readonly SoundEffect _salvage;
     private readonly SoundEffect _victory;
     private readonly SoundEffect _defeat;
@@ -76,6 +80,8 @@ public sealed class SoundDirector
     private bool _previousLowO2;
     private int _livingCrew = -1;
     private HashSet<string> _lowCrew = new();
+    private int _previousEnemyHull = int.MaxValue;       // last combat-frame enemy hull, so a kill (->0) rings the ship-breakup boom (a surrender clears at hull>0 and stays quiet)
+    private bool[] _weaponPrimed = Array.Empty<bool>();  // per-slot "was ready last frame", to ring the chime only on the rising edge a weapon finishes charging
 
     private SoundDirector(SimulationHost host)
     {
@@ -85,101 +91,37 @@ public sealed class SoundDirector
         _previousScrap = host.State.Ship?.Scrap ?? 0;
 
         _click = Synth(0.035f, t => Sine(t, 2100f) * Decay(t, 0.035f) * 0.5f);
-        // The LASER = a Star Wars-style blaster, the way the original was a hammer struck on a guy-wire: a metal
-        // tone whose pitch PLUNGES fast (the "dewww"), with an inharmonic partial for the twang, a crisp attack
-        // tick, soft-clipped for body, then a short reverb tail for space. No sawtooth = no aliasing buzz.
-        float[] blaster = RenderTone(0.17f,
-            t => 180f + 1750f * MathF.Exp(-t / 0.013f),                                                  // the fast pitch plunge
-            t => MathF.Exp(-t / 0.06f),                                                                  // snappy decay
-            (ph, t) => MathF.Sin(ph) * 0.6f + MathF.Sin(ph * 2.01f) * 0.22f + MathF.Sin(ph * 3.0f) * 0.10f);  // 2.01x = metallic
-        MixInto(blaster, Render(0.012f, t => Noise(t) * MathF.Exp(-t / 0.0022f)), 0, 0.55f);             // a crisp attack tick
-        SoftClip(blaster, 1.7f);
-        float[] blasterMix = Reverb(blaster, 0.16f, 0.30f, 1.0f);
-        Limit(blasterMix, 0.95f);   // post-reverb peak was ~1.2 → tame it so the PCM clamp never flat-tops (clips) it
-        _playerFire = ToEffect(blasterMix);
-
-        // Enemy fire = the same trick pitched down + grittier, in a slightly bigger room.
-        float[] enemyBlaster = RenderTone(0.19f,
-            t => 130f + 1150f * MathF.Exp(-t / 0.017f),
-            t => MathF.Exp(-t / 0.07f),
-            (ph, t) => MathF.Sin(ph) * 0.55f + MathF.Sin(ph * 2.02f) * 0.2f + Noise(t) * 0.12f * MathF.Exp(-t / 0.02f));
-        SoftClip(enemyBlaster, 1.55f);
-        float[] enemyMix = Reverb(enemyBlaster, 0.18f, 0.32f, 1.15f);
-        Limit(enemyMix, 0.95f);
-        _enemyFire = ToEffect(enemyMix);
-        _impactEnemy = Synth(0.09f, t => (Noise(t) * 0.55f + Sine(t, 190f) * 0.5f) * Decay(t, 0.09f));
-        _impactShip = Synth(0.16f, t => (Noise(t) * 0.4f + Sine(t, 105f) * 0.75f) * Decay(t, 0.16f));
+        // Hybrid weapon voices: our layered/produced character, pulled to FTL's brightness + length. (See *Shot builders.)
+        _playerFire = ToEffect(LaserShot(false));
+        _enemyFire = ToEffect(LaserShot(true));
+        // Layered hull hits (FTL ~70% sub/low + a debris tail): a sharp CRACK + a low BOOM body + a broadband
+        // DEBRIS tail ringing out — not the old single-band thud. Two seeds so "you hit them" and "they hit you"
+        // aren't the identical sample (the call site also pitches enemy fire down a touch).
+        _impactEnemy = ToEffect(HullHit(20));
+        _impactShip = ToEffect(HullHit(70));
 
         // The weapon families. Beam = a sustained electric sear (two near-frequencies beating);
         // ion = a stuttering blue zap; fire = an incendiary whoosh; flak = a gravelly scatter of
         // pops; kinetic = a heavy down-thumping slug; missile = a launch whoosh (the boom is its
         // impact); pike = a thin high pierce. All categorically distinct - tune the mix by ear.
-        // Beam = a sustained energy sear: a clean phase-accurate harmonic stack with a gentle vibrato for life
-        // (no beating, no reverb-comb ringing — both made the old one buzz), with a faint airy shimmer on top.
-        float[] beam = RenderTone(0.30f,
-            t => 540f + 5f * MathF.Sin(t * 34f),
-            t => Attack(t, 0.05f) * (0.7f + 0.3f * Decay(t, 0.30f)),
-            (ph, t) => MathF.Sin(ph) * 0.42f + MathF.Sin(ph * 2f) * 0.13f + MathF.Sin(ph * 3f) * 0.06f);
-        float[] beamShimmer = Render(0.30f, t => Noise(t));
-        LowPass(beamShimmer, 3200f, 2);
-        for (int i = 0; i < beam.Length; i++)
-        {
-            beam[i] += beamShimmer[i] * 0.05f * Decay(i / (float)SampleRate, 0.30f);
-        }
+        _fireBeam = ToEffect(BeamShot());
+        _fireIon = ToEffect(IonShot());
+        _fireFire = ToEffect(FireShot());
+        _fireFlak = ToEffect(FlakShot());
+        _fireKinetic = ToEffect(KineticShot());
+        _fireMissile = ToEffect(MissileShot());
+        _firePike = ToEffect(PikeShot());
 
-        _fireBeam = ToEffect(beam);
-        // Ion = an electric warble with a SOFT pulse (no hard stutter) in a distinct mid register.
-        _fireIon = ToEffect(Reverb(RenderTone(0.22f,
-            t => 760f + 300f * MathF.Sin(t * 90f),
-            t => Decay(t, 0.22f) * (0.7f + 0.3f * MathF.Sin(t * 220f)),
-            (ph, t) => MathF.Sin(ph) * 0.46f + MathF.Sin(ph * 2f) * 0.12f + Noise(t) * 0.08f), 0.12f, 0.20f, 0.8f));
-        // Fire = an incendiary whoosh: LOW-PASSED noise (soft air, not harsh static) swelling over a warm body.
-        float[] fire = Render(0.30f, t => Noise(t));
-        LowPass(fire, 1900f, 2);
-        for (int i = 0; i < fire.Length; i++)
-        {
-            float ft = i / (float)SampleRate;
-            fire[i] = fire[i] * 1.7f * Attack(ft, 0.06f) * Decay(ft, 0.30f) + Sine(ft, 96f) * 0.22f * Decay(ft, 0.30f);
-        }
-
-        SoftClip(fire, 1.2f);
-        _fireFire = ToEffect(fire);
-        // Flak = a gravelly scatter of pops.
-        _fireFlak = Synth(0.18f, t =>
-            Noise(t) * 0.5f * Decay(t % 0.028f, 0.028f) * Decay(t, 0.18f) + Sine(t, 240f) * 0.15f * Decay(t, 0.06f));
-        // Kinetic = a heavy slug: a deep down-thump with a crack, soft-clipped for body (dry — it's mass, not energy).
-        float[] kinetic = RenderTone(0.16f,
-            t => 88f + 230f * MathF.Exp(-t / 0.02f),
-            t => MathF.Exp(-t / 0.07f),
-            (ph, t) => MathF.Sin(ph) * 0.8f + Noise(t) * 0.32f * MathF.Exp(-t / 0.01f));
-        SoftClip(kinetic, 1.8f);
-        Limit(kinetic, 0.95f);
-        _fireKinetic = ToEffect(kinetic);
-        // Missile = a launch whoosh (the boom is its impact).
-        _fireMissile = Synth(0.24f, t =>
-            (Noise(t) * 0.32f + Sine(t, Sweep(t, 0.24f, 200f, 520f)) * 0.3f) * Attack(t, 0.03f) * Decay(t, 0.24f));
-        // Pike = a thin lance: a quick pierce that descends, with its shrill top pulled well down.
-        _firePike = ToEffect(Reverb(RenderTone(0.13f,
-            t => 520f + 1080f * MathF.Exp(-t / 0.05f),
-            t => MathF.Exp(-t / 0.055f),
-            (ph, t) => MathF.Sin(ph) * 0.5f + MathF.Sin(ph * 1.5f) * 0.12f), 0.12f, 0.24f, 0.8f));
-
-        // Impacts that read the weapon: a shield layer pops with a bright rising ring; a heavy
-        // round (missile/bomb/kinetic) lands a low boom; ion settles into an electric zap; fire
-        // ignites with a crackling whoosh. Everything else uses the generic thud above.
-        // A shield layer popping: a bright rising ring with a little space.
-        _impactShield = ToEffect(Reverb(Render(0.16f, t =>
-            Sine(t, Sweep(t, 0.16f, 720f, 1160f)) * 0.4f * Decay(t, 0.16f) + Noise(t) * 0.08f * Decay(t, 0.05f)),
-            0.14f, 0.26f, 0.8f));
-        // A heavy round landing: a low boom, soft-clipped so it lands with body instead of harsh noise.
-        float[] boom = Render(0.34f, t =>
-            (Noise(t) * 0.55f + Sine(t, Sweep(t, 0.34f, 150f, 48f)) * 0.7f) * Decay(t, 0.34f));
-        SoftClip(boom, 1.6f);
-        _impactBoom = ToEffect(boom);
-        _impactIonHit = Synth(0.14f, t =>
-            (Square(t, 1400f) * 0.18f + Noise(t) * 0.32f) * Decay(t, 0.14f));
-        _impactFireHit = Synth(0.22f, t =>
-            (Noise(t) * 0.4f + Sine(t, 120f) * 0.3f) * Decay(t, 0.22f));
+        // Impacts that read the weapon, all rebuilt in the layered (crack + body + tail) style. A shield layer
+        // pops with a low wobble swell + a light tick; a heavy round (missile/bomb/kinetic) lands a punchy low
+        // boom; ion settles into an electric zap; fire ignites with a crackling whoosh; flak scatters a mid
+        // burst. Everything else uses the layered hull thud above. The big ship-breakup boom is held for kills.
+        _impactShield = ToEffect(ShieldHit());
+        _impactBoom = ToEffect(HeavyBoom());
+        _impactIonHit = ToEffect(IonHit());
+        _impactFireHit = ToEffect(FireHit());
+        _impactFlak = ToEffect(FlakImpact());
+        _shipExplode = ToEffect(Explosion());
         _lockAlarm = Synth(0.30f, t => Square(t, t % 0.15f < 0.075f ? 760f : 580f) * 0.25f * Attack(t, 0.02f));
         _pauseTick = Synth(0.05f, t => Sine(t, 1350f) * Decay(t, 0.05f) * 0.35f);
         _jump = Synth(0.32f, t => (Sine(t, Sweep(t, 0.32f, 180f, 860f)) * 0.6f + Noise(t) * 0.18f) * Decay(t, 0.32f));
@@ -189,6 +131,10 @@ public sealed class SoundDirector
             (Sine(t, 82f) * 0.7f + Noise(t) * 0.28f) * Decay(t, 0.07f)                          // the lever throw clunk
             + Sine(t, Sweep(t, 0.8f, 150f, 560f)) * 0.32f * Attack(t, 0.14f) * Decay(t, 0.8f)    // the drive spooling up
             + Sine(t, Sweep(t, 0.8f, 74f, 280f)) * 0.18f * Attack(t, 0.14f) * Decay(t, 0.8f));   // a sub-octave for weight
+        // The jump-cleared bell + the weapon-ready chime, matched to FTL's measured references (bell.ogg /
+        // WeaponReady2). The bell is one mellow strike ~474 Hz with a long ring; the chime a short rising swell.
+        _jumpReady = ToEffect(JumpChargedBell());
+        _weaponReady = ToEffect(WeaponReadyChime());
         _salvage = Synth(0.28f, t => Sine(t, t < 0.12f ? 660f : 990f) * Decay(t % 0.14f, 0.14f) * 0.45f);
         _victory = Synth(0.55f, t => Sine(t, t < 0.16f ? 523f : t < 0.32f ? 659f : 784f) * Decay(t % 0.18f, 0.20f) * 0.5f);
         _defeat = Synth(0.65f, t => Saw(t, 88f) * (1f - t / 0.65f) * 0.45f);
@@ -219,11 +165,11 @@ public sealed class SoundDirector
             Noise(t) * 0.4f * Decay(t, 0.05f) +
             Sine(t, t < 0.06f ? 0f : 880f) * Decay(t % 0.05f, 0.06f) * 0.3f);
 
-        // A hand taking a bad wound: a short low grunt of effort. A hand going down: a somber falling tone.
-        _crewWound = Synth(0.16f, t => (Sine(t, Sweep(t, 0.16f, 430f, 250f)) * 0.4f + Noise(t) * 0.22f) * Decay(t, 0.16f));
-        _crewDown = Synth(0.7f, t =>
-            (Sine(t, Sweep(t, 0.7f, 300f, 110f)) * 0.5f + Sine(t, Sweep(t, 0.7f, 150f, 55f)) * 0.3f) * Decay(t, 0.7f) +
-            Noise(t) * 0.12f * Decay(t, 0.14f));
+        // A hand taking a bad wound / going down — re-done as SHORT VOCAL CRIES (FTL's crew are voiced, not
+        // musical tones): a glottal source through resonant FORMANTS = a stylized "ungh" wince and a descending
+        // "ah" death cry with a breath under it.
+        _crewWound = ToEffect(CrewWound());
+        _crewDown = ToEffect(CrewDown());
 
         // O2 warning: a two-tone life-support klaxon with a breathy hiss beneath — distinct from the higher
         // combat lock alarm.
@@ -241,24 +187,14 @@ public sealed class SoundDirector
             (Sine(t, Sweep(t, 0.35f, 300f, 760f)) * 0.36f + Sine(t, Sweep(t, 0.35f, 600f, 1520f)) * 0.14f)
             * Attack(t, 0.02f) * Decay(t, 0.5f));
 
-        // Per-species voices for the crew comm chip — a quick syllable that reads as "who just spoke".
-        _barkHuman = Synth(0.14f, t => Sine(t, Sweep(t, 0.14f, 320f, 280f)) * 0.4f * Decay(t, 0.14f) * Attack(t, 0.01f) + Noise(t) * 0.03f);
-        _barkEngi = Synth(0.16f, t => Square(t, t % 0.05f < 0.025f ? 1200f : 1600f) * 0.18f * Decay(t % 0.05f, 0.05f) * Decay(t, 0.16f));
-        _barkMantis = Synth(0.15f, t => Noise(t) * 0.4f * Decay(t % 0.012f, 0.012f) * Decay(t, 0.15f) + Sine(t, 900f) * 0.08f * Decay(t, 0.15f));
-        float[] rock = RenderTone(0.20f,
-            t => 150f - 55f * Attack(t, 0.20f),
-            t => Attack(t, 0.02f) * Decay(t, 0.20f),
-            (ph, t) => MathF.Sin(ph) * 0.5f + MathF.Sin(ph * 1.5f) * 0.12f);
-        float[] gravel = Render(0.20f, t => Noise(t));
-        LowPass(gravel, 700f, 2);
-        for (int i = 0; i < rock.Length; i++)
-        {
-            rock[i] += gravel[i] * 0.4f * Decay(i / (float)SampleRate, 0.20f);
-        }
-
-        SoftClip(rock, 1.3f);
-        _barkRock = ToEffect(rock);
-        _barkZoltan = Synth(0.18f, t => (Sine(t, 1320f) * 0.3f + Sine(t, 1980f) * 0.16f) * Decay(t, 0.18f) * Attack(t, 0.005f));
+        // Per-species voices for the crew comm chip — a quick voiced syllable that reads as "who just spoke",
+        // each its own pitch/formants/articulation: human a neutral "uh", Engi a bitcrushed vocoder blip,
+        // Mantis a gated chitter, Rock a deep gravelly rumble, Zoltan a bright rising shimmer.
+        _barkHuman = ToEffect(BarkHuman());
+        _barkEngi = ToEffect(BarkEngi());
+        _barkMantis = ToEffect(BarkMantis());
+        _barkRock = ToEffect(BarkRock());
+        _barkZoltan = ToEffect(BarkZoltan());
 
         // The looping engine rumble. A whole number of periods at the sample rate so the
         // loop point never clicks (60Hz divides 0.5s). Deliberately LOW - a felt rumble,
@@ -393,6 +329,12 @@ public sealed class SoundDirector
 
         UpdateBed(state);
 
+        UpdateWeaponReady(state);
+        if (state.Phase == GamePhase.Combat && state.Enemy is not null)
+        {
+            _previousEnemyHull = state.Enemy.Hull;   // remember the live hull so a kill (->0) can ring the breakup boom at resolution
+        }
+
         // The comm chip opening: a squawk through static, pitched up for your own
         // crew (the friendly channel reads bright), down for the contact.
         if (state.CommSerial != _previousCommSerial)
@@ -478,9 +420,16 @@ public sealed class SoundDirector
             {
                 case GamePhase.Combat:
                     Play(_lockAlarm, 0.30f);
+                    _previousEnemyHull = int.MaxValue;   // fresh fight — don't let a prior kill's 0-hull leak into this resolution
                     break;
                 case GamePhase.Reward when _previousPhase == GamePhase.Combat:
+                    if (_previousEnemyHull <= 0)
+                    {
+                        Play(_shipExplode, 0.5f);        // the enemy ship broke up (a real kill; a surrender clears at hull>0 and stays quiet)
+                    }
+
                     Play(_salvage, 0.40f);
+                    Play(_jumpReady, 0.42f);             // combat's over, the drive's clear — you may jump out (FTL's post-fight bell)
                     break;
                 case GamePhase.Victory:
                     Play(_victory, 0.45f);
@@ -666,8 +615,37 @@ public sealed class SoundDirector
             "missile" or "bomb" or "kinetic" => (_impactBoom, 0.42f),
             "ion" => (_impactIonHit, 0.30f),
             "fire" => (_impactFireHit, 0.34f),
+            "flak" => (_impactFlak, 0.40f),
             _ => (fromEnemy ? _impactShip : _impactEnemy, 0.38f),
         };
+    }
+
+    /// <summary>Rings the weapon-ready chime once on the rising edge a player weapon finishes charging
+    /// (Armed && Charge ≥ Cooldown). Only while already in a fight, and never on the frame combat opens — so a
+    /// pre-igniter / warm-rack gun that starts hot doesn't chime on entry. Charge zeroes on fire, so every
+    /// recharge re-arms the edge, exactly like FTL's per-weapon ready blip.</summary>
+    private void UpdateWeaponReady(RunState state)
+    {
+        ShipRuntime? ship = state.Ship;
+        int count = ship?.Weapons.Count ?? 0;
+        if (_weaponPrimed.Length != count)
+        {
+            Array.Resize(ref _weaponPrimed, count);
+        }
+
+        bool ringingAllowed = state.Phase == GamePhase.Combat && _previousPhase == GamePhase.Combat;
+        for (int i = 0; i < count; i++)
+        {
+            WeaponRuntime w = ship!.Weapons[i];
+            WeaponDef? def = _host.Sim.Weapon(w.WeaponId);
+            bool ready = w.Armed && def is { Cooldown: > 0f } && w.Charge >= def.Cooldown;
+            if (ready && !_weaponPrimed[i] && ringingAllowed)
+            {
+                Play(_weaponReady, 0.30f, (i % 2) * 0.05f);   // tiny per-slot detune so a synchronized pair doesn't phase-flam
+            }
+
+            _weaponPrimed[i] = ready;
+        }
     }
 
     // ----- synthesis -----
@@ -767,6 +745,602 @@ public sealed class SoundDirector
                 buf[i] = prev;
             }
         }
+    }
+
+    /// <summary>2-pole RESONANT low-pass (a Chamberlin state-variable filter) whose cutoff sweeps from
+    /// <paramref name="cutStartHz"/> to <paramref name="cutEndHz"/> across the buffer (along t^shape).
+    /// q&gt;1 puts a resonant peak at the cutoff — the analog "squelch"/vowel that reads as a real synth.
+    /// This is the music engine's key timbre tool: tanh warmth alone reads acoustic; resonance reads
+    /// electronic. In-place. (Cutoff is clamped low enough that the SVF stays stable with resonance.)</summary>
+    private static void SweepReson(float[] buf, float cutStartHz, float cutEndHz, float q, float shape = 1f)
+    {
+        float damp = Math.Clamp(1f / MathF.Max(0.3f, q), 0f, 1.9f);
+        float low = 0f, band = 0f;
+        int nm1 = Math.Max(1, buf.Length - 1);
+        for (int i = 0; i < buf.Length; i++)
+        {
+            float u = shape == 1f ? i / (float)nm1 : MathF.Pow(i / (float)nm1, shape);
+            float cut = cutStartHz + (cutEndHz - cutStartHz) * u;
+            float fco = 2f * MathF.Sin(MathF.PI * MathF.Min(cut, SampleRate * 0.20f) / SampleRate);
+            float input = buf[i];
+            low += fco * band;
+            float high = input - low - damp * band;
+            band += fco * high;
+            buf[i] = low;
+        }
+    }
+
+    /// <summary>Fixed-cutoff resonant low-pass — a <see cref="SweepReson"/> that doesn't move.</summary>
+    private static void ResonantLowPass(float[] buf, float cutoffHz, float q) => SweepReson(buf, cutoffHz, cutoffHz, q);
+
+    /// <summary>High-pass = the signal minus its low-pass. Returns a new buffer; the input is untouched.</summary>
+    private static float[] HighPass(float[] buf, float cutoffHz, int passes = 1)
+    {
+        var lp = (float[])buf.Clone();
+        LowPass(lp, cutoffHz, passes);
+        var o = new float[buf.Length];
+        for (int i = 0; i < buf.Length; i++)
+        {
+            o[i] = buf[i] - lp[i];
+        }
+
+        return o;
+    }
+
+    /// <summary>Lo-fi: quantize to <paramref name="bits"/> and sample-and-hold every <paramref name="hold"/>
+    /// samples — a digital / chiptune edge for the Engi-flavoured cues. In-place.</summary>
+    private static void BitCrush(float[] buf, int bits, int hold = 1)
+    {
+        float lv = 1 << (bits - 1);
+        float held = 0f;
+        for (int i = 0; i < buf.Length; i++)
+        {
+            if (hold <= 1 || i % hold == 0)
+            {
+                held = MathF.Round(Math.Clamp(buf[i], -1f, 1f) * lv) / lv;
+            }
+
+            buf[i] = held;
+        }
+    }
+
+    /// <summary>Band-limited saw from an accumulated phase (a sum of harmonics) — richer than a naive ramp and
+    /// without its worst aliasing. The analog-subtractive workhorse: build these, then carve with a resonant filter.</summary>
+    private static float SawBL(float phase, int harmonics)
+    {
+        float s = 0f;
+        for (int k = 1; k <= harmonics; k++)
+        {
+            s += MathF.Sin(k * phase) / k;
+        }
+
+        return s * (2f / MathF.PI);
+    }
+
+    // ===== HYBRID WEAPON VOICES (our layered/produced character, pulled to FTL's brightness + length) =====
+
+    /// <summary>A sharp transient: a high-passed noise burst + a high ping. Used as the attack "crack" layer.</summary>
+    private static float[] Snap(float bright, float dur, float gain, int seed)
+    {
+        int m = (int)(SampleRate * dur); var s = new float[m];
+        for (int i = 0; i < m; i++) { float t = i / (float)SampleRate; s[i] = Noise(t + seed * 0.013f) * MathF.Exp(-t / 0.0035f); }
+        s = HighPass(s, bright * 0.6f);
+        for (int i = 0; i < m; i++) { float t = i / (float)SampleRate; s[i] = (s[i] * 0.75f + MathF.Sin(MathF.Tau * bright * t) * MathF.Exp(-t / 0.004f) * 0.35f) * gain; }
+        return s;
+    }
+
+    /// <summary>The LASER (player or enemy): detuned saws + soft square + sub through a resonant cutoff plunge,
+    /// a bright top zap, a sub, a crisp snap. Short + bright (FTL), warm + layered (ours).</summary>
+    private static float[] LaserShot(bool enemy)
+    {
+        int n = (int)(SampleRate * (enemy ? 0.24f : 0.22f));
+        var body = new float[n]; var extra = new float[n];
+        float p1 = 0f, p2 = 0f, ptop = 0f, psub = 0f;
+        float fhi = enemy ? 1500f : 1900f, flo = enemy ? 230f : 320f, tau = enemy ? 0.018f : 0.016f, subBase = enemy ? 100f : 120f, sq = enemy ? 1.6f : 1.5f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = flo + fhi * MathF.Exp(-t / tau);
+            p1 += MathF.Tau * f / SampleRate; p2 += MathF.Tau * f * 1.007f / SampleRate; ptop += MathF.Tau * f * 2f / SampleRate;
+            float fsub = subBase + 80f * MathF.Exp(-t / 0.02f); psub += MathF.Tau * fsub / SampleRate;
+            body[i] = 0.5f * SawBL(p1, 12) + 0.5f * SawBL(p2, 12) + 0.30f * MathF.Tanh(MathF.Sin(p1) * sq) + 0.18f * MathF.Sin(2f * p1);
+            extra[i] = MathF.Sin(ptop) * MathF.Exp(-t / 0.04f) * (enemy ? 0.12f : 0.16f) + MathF.Tanh(MathF.Sin(psub) * 1.4f) * MathF.Exp(-t / 0.045f) * 0.35f;
+        }
+        SweepReson(body, enemy ? 6800f : 7800f, enemy ? 1100f : 1400f, enemy ? 3.4f : 3.2f, enemy ? 0.42f : 0.40f);
+        SoftClip(body, enemy ? 1.9f : 1.8f);
+        for (int i = 0; i < n; i++) body[i] = body[i] * MathF.Exp(-(i / (float)SampleRate) / (enemy ? 0.065f : 0.06f)) * 0.8f + extra[i];
+        MixInto(body, Snap(enemy ? 5400f : 6800f, 0.014f, enemy ? 0.7f : 0.85f, enemy ? 3 : 2), 0, 1f);
+        SoftClip(body, 1.2f);
+        float[] mix = Reverb(body, enemy ? 0.14f : 0.12f, enemy ? 0.22f : 0.20f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    /// <summary>A long, bright, moving sustained sear (FTL beam ~1.6 s, very bright).</summary>
+    private static float[] BeamShot()
+    {
+        int n = (int)(SampleRate * 1.6f); var buf = new float[n]; float p1 = 0f, p2 = 0f, p3 = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate; float f = 520f + 7f * MathF.Sin(MathF.Tau * 24f * t);
+            p1 += MathF.Tau * f / SampleRate; p2 += MathF.Tau * f * 1.004f / SampleRate; p3 += MathF.Tau * f * 3f / SampleRate;
+            buf[i] = 0.5f * SawBL(p1, 14) + 0.5f * SawBL(p2, 14) + 0.3f * MathF.Tanh(MathF.Sin(p1) * 1.4f) + MathF.Sin(p3) * 0.10f * (0.5f + 0.5f * MathF.Sin(MathF.Tau * 6f * t));
+        }
+        SweepReson(buf, 2600f, 5200f, 2.4f, 1.0f);
+        var air = new float[n]; for (int i = 0; i < n; i++) air[i] = Noise(i / (float)SampleRate + 5f);
+        LowPass(air, 6000f, 1); air = HighPass(air, 2500f);
+        int a = (int)(0.04f * SampleRate), rel = (int)(0.12f * SampleRate);
+        for (int i = 0; i < n; i++)
+        {
+            float env = 1f; if (i < a) env = MathF.Pow(i / (float)a, 0.6f); if (i > n - rel) env *= (n - i) / (float)rel;
+            buf[i] = (buf[i] + air[i] * 0.05f) * env;
+        }
+        SoftClip(buf, 1.5f); float[] mix = Reverb(buf, 0.22f, 0.26f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    /// <summary>An electric warble, bitcrushed, ~1 s (FTL ion).</summary>
+    private static float[] IonShot()
+    {
+        int n = (int)(SampleRate * 1.0f); var buf = new float[n]; float p = 0f;
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; float f = 540f + 280f * MathF.Sin(MathF.Tau * 70f * t); p += MathF.Tau * f / SampleRate; buf[i] = MathF.Tanh(MathF.Sin(p) * 1.6f) + 0.4f * SawBL(p, 12); }
+        SweepReson(buf, 3400f, 1400f, 3.6f, 0.7f); BitCrush(buf, 8);
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; buf[i] *= MathF.Exp(-t / 0.45f) * (0.7f + 0.3f * MathF.Sin(MathF.Tau * 180f * t)); }
+        MixInto(buf, Snap(5600f, 0.015f, 0.4f, 4), 0, 1f); SoftClip(buf, 1.6f);
+        float[] mix = Reverb(buf, 0.18f, 0.22f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    /// <summary>An incendiary whoosh that opens up.</summary>
+    private static float[] FireShot()
+    {
+        int n = (int)(SampleRate * 0.34f); var buf = new float[n];
+        for (int i = 0; i < n; i++) buf[i] = Noise(i / (float)SampleRate + 6f);
+        LowPass(buf, 2400f, 2);
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; buf[i] = buf[i] * 1.6f * (Math.Clamp(t / 0.05f, 0f, 1f) * MathF.Exp(-t / 0.30f)) + MathF.Sin(MathF.Tau * 110f * t) * 0.20f * MathF.Exp(-t / 0.28f); }
+        SweepReson(buf, 800f, 3200f, 2.0f, 1.0f); SoftClip(buf, 1.2f);
+        float[] mix = Reverb(buf, 0.16f, 0.18f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    /// <summary>A sharp, bright scatter of pops (FTL flak/kernel).</summary>
+    private static float[] FlakShot()
+    {
+        int n = (int)(SampleRate * 0.42f); var buf = new float[n];
+        float[] pos = { 0.00f, 0.03f, 0.06f, 0.085f, 0.11f, 0.135f, 0.155f };
+        float[] frq = { 1200f, 1700f, 950f, 1500f, 1100f, 1850f, 1350f };
+        float[] gns = { 1.0f, 0.7f, 0.85f, 0.6f, 0.9f, 0.65f, 0.8f };
+        int m = (int)(SampleRate * 0.03f);
+        for (int k = 0; k < pos.Length; k++)
+        {
+            int start = (int)(pos[k] * SampleRate);
+            for (int i = 0; i < m && start + i < n; i++) { float t = i / (float)SampleRate; buf[start + i] += MathF.Tanh((Noise(t + k) * 0.7f + MathF.Sin(MathF.Tau * frq[k] * t) * 0.4f) * MathF.Exp(-t / 0.012f) * 1.5f) * gns[k]; }
+        }
+        buf = HighPass(buf, 600f); SoftClip(buf, 1.3f);
+        float[] mix = Reverb(buf, 0.14f, 0.22f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    /// <summary>A heavy slug: a deep pitch-drop thump + a metallic crack + sub.</summary>
+    private static float[] KineticShot()
+    {
+        int n = (int)(SampleRate * 0.20f); var buf = new float[n]; var ck = new float[n]; float p = 0f;
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; float f = 90f + 280f * MathF.Exp(-t / 0.02f); p += MathF.Tau * f / SampleRate; buf[i] = MathF.Sin(p) * MathF.Exp(-t / 0.09f); ck[i] = Noise(t + 11f) * MathF.Exp(-t / 0.004f); }
+        ck = HighPass(ck, 3000f);
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; buf[i] = MathF.Tanh((buf[i] + ck[i] * 0.5f) * 2.0f) / MathF.Tanh(2.0f) + MathF.Sin(MathF.Tau * 55f * t) * MathF.Exp(-t / 0.07f) * 0.5f; }
+        SoftClip(buf, 1.2f); float[] mix = Reverb(buf, 0.12f, 0.14f, 1f); Limit(mix, 0.97f); return mix;
+    }
+
+    /// <summary>A LOW, dark launch whoosh + rumble + a thump (FTL missile-small).</summary>
+    private static float[] MissileShot()
+    {
+        int n = (int)(SampleRate * 0.9f); var nz = new float[n]; var rumble = new float[n]; var thump = new float[n]; float pr = 0f, pt = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate; nz[i] = Noise(t + 12f);
+            float fr = 70f + 40f * Math.Clamp(t / 0.6f, 0f, 1f); pr += MathF.Tau * fr / SampleRate;
+            float ft = 150f + 90f * MathF.Exp(-t / 0.02f); pt += MathF.Tau * ft / SampleRate;
+            rumble[i] = MathF.Sin(pr) * MathF.Exp(-t / 0.5f) * 0.5f; thump[i] = MathF.Tanh(MathF.Sin(pt) * 1.6f) / MathF.Tanh(1.6f) * MathF.Exp(-t / 0.06f) * 0.4f;
+        }
+        LowPass(nz, 1100f, 2);
+        var low = new float[n];
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; low[i] = nz[i] * Math.Clamp(t / 0.05f, 0f, 1f) * MathF.Exp(-t / 0.5f) * 0.55f + rumble[i]; }
+        LowPass(low, 1400f, 1);
+        for (int i = 0; i < n; i++) low[i] += thump[i];
+        SoftClip(low, 1.2f); float[] mix = Reverb(low, 0.18f, 0.16f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    /// <summary>A thin, bright pierce that descends.</summary>
+    private static float[] PikeShot()
+    {
+        int n = (int)(SampleRate * 0.14f); var buf = new float[n]; float p = 0f;
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; float f = 560f + 1400f * MathF.Exp(-t / 0.05f); p += MathF.Tau * f / SampleRate; buf[i] = MathF.Tanh(MathF.Sin(p) * 1.5f) + 0.3f * SawBL(p, 12); }
+        SweepReson(buf, 7000f, 1800f, 3.6f, 0.5f); SoftClip(buf, 1.7f);
+        for (int i = 0; i < n; i++) buf[i] *= MathF.Exp(-(i / (float)SampleRate) / 0.05f);
+        MixInto(buf, Snap(7400f, 0.01f, 0.5f, 5), 0, 1f);
+        float[] mix = Reverb(buf, 0.12f, 0.24f, 1f); Limit(mix, 0.95f); return mix;
+    }
+
+    // ===== LAYERED IMPACTS (a sharp transient CRACK + a sub/low BOOM body + a broadband DEBRIS tail) =====
+
+    /// <summary>LAYER 1 — a sharp transient: a high-passed noise burst + a short high ping.</summary>
+    private static float[] Crack(int n, float bright, float dur, float gain, int seed)
+    {
+        int m = Math.Min((int)(SampleRate * dur), n);
+        var burst = new float[m];
+        for (int i = 0; i < m; i++) { float t = i / (float)SampleRate; burst[i] = Noise(t + seed * 0.013f) * MathF.Exp(-t / 0.0022f); }
+        burst = HighPass(burst, bright * 0.6f);
+        var outBuf = new float[n];
+        for (int i = 0; i < m; i++) { float t = i / (float)SampleRate; outBuf[i] = burst[i] * gain + MathF.Sin(MathF.Tau * bright * t) * MathF.Exp(-t / 0.003f) * gain * 0.35f; }
+        return outBuf;
+    }
+
+    /// <summary>LAYER 2 — the deep sub+low BOOM (the weight): a fast pitch plunge body + a sub sine, soft-clipped.</summary>
+    private static float[] Boom(int n, float f0, float f1, float tau, float sub, float gain)
+    {
+        var outBuf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = f1 + (f0 - f1) * MathF.Exp(-t / 0.02f); ph += MathF.Tau * f / SampleRate;
+            float body = MathF.Sin(ph) * MathF.Exp(-t / tau);
+            float subv = MathF.Sin(MathF.Tau * sub * t) * MathF.Exp(-t / (tau * 1.3f)) * 0.7f;
+            outBuf[i] = SoftClipSample(body + subv, 1.8f) * gain;
+        }
+
+        return outBuf;
+    }
+
+    /// <summary>LAYER 3 — a band of DEBRIS/crackle ringing out (the tail): band-passed noise with a quick fade-in.</summary>
+    private static float[] Debris(int n, float lo, float hi, float tau, float gain, int seed)
+    {
+        var nz = new float[n];
+        for (int i = 0; i < n; i++) nz[i] = Noise(i / (float)SampleRate + seed * 0.013f);
+        nz = HighPass(nz, lo); LowPass(nz, hi, 1);
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; nz[i] *= MathF.Exp(-t / tau) * gain * (0.35f + 0.65f * Math.Clamp(t / 0.02f, 0f, 1f)); }
+        return nz;
+    }
+
+    /// <summary>A hull hit (FTL ~70% sub/low + a debris tail): a thud + a low body + some debris. seed varies the noise.</summary>
+    private static float[] HullHit(int seed)
+    {
+        int n = (int)(SampleRate * 1.2f);
+        var outBuf = Crack(n, 3000f, 0.012f, 0.35f, seed);
+        MixInto(outBuf, Boom(n, 240f, 150f, 0.20f, 85f, 0.5f), 0, 1f);
+        MixInto(outBuf, Debris(n, 200f, 2800f, 0.42f, 0.6f, seed + 1), 0, 1f);
+        SoftClip(outBuf, 1.1f);
+        float[] mix = Reverb(outBuf, 0.22f, 0.18f, 1f); Limit(mix, 0.97f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A shield layer popping: a low wobble swell (slow attack) + a light contact tick.</summary>
+    private static float[] ShieldHit()
+    {
+        int n = (int)(SampleRate * 0.9f); var tone = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = 300f + 110f * MathF.Sin(MathF.Tau * 12f * t); ph += MathF.Tau * f / SampleRate;
+            float env = Math.Clamp(t / 0.08f, 0f, 1f) * MathF.Exp(-t / 0.30f);
+            tone[i] = MathF.Tanh(MathF.Sin(ph) * 1.4f) * env;   // soft_square (non-normalized, like the lab) under its swell envelope
+        }
+
+        ResonantLowPass(tone, 620f, 2.5f);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) outBuf[i] = tone[i] * 0.6f;
+        MixInto(outBuf, Crack(n, 1600f, 0.008f, 0.12f, 30), 0, 1f);
+        SoftClip(outBuf, 1.3f);
+        float[] mix = Reverb(outBuf, 0.18f, 0.20f, 1f); Limit(mix, 0.95f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A heavy round (missile/bomb/kinetic) landing on the hull: a low-bright crack + a deep punchy boom +
+    /// a short low debris tail. Layered, but kept short + sub-weighted so it lands per-hit (the long 2-s breakup
+    /// boom is held for an actual kill).</summary>
+    private static float[] HeavyBoom()
+    {
+        int n = (int)(SampleRate * 0.6f);
+        var outBuf = Crack(n, 3000f, 0.014f, 0.6f, 40);                  // a present crack so it reads as an impact, not just a sub
+        MixInto(outBuf, Boom(n, 240f, 95f, 0.30f, 55f, 0.5f), 0, 1f);    // a deep boom that still lands above the sub floor
+        MixInto(outBuf, Debris(n, 180f, 2400f, 0.40f, 0.5f, 41), 0, 1f); // low-mid body so it has weight on small speakers too
+        SoftClip(outBuf, 1.15f);
+        float[] mix = Reverb(outBuf, 0.20f, 0.18f, 1f); Limit(mix, 0.97f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>An ion round landing: a bright electric crack + a bitcrushed warble zap decaying fast + a little debris.</summary>
+    private static float[] IonHit()
+    {
+        int n = (int)(SampleRate * 0.3f); var z = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = 1300f + 200f * MathF.Sin(MathF.Tau * 90f * t); ph += MathF.Tau * f / SampleRate;
+            z[i] = MathF.Tanh(MathF.Sin(ph) * 1.6f) + 0.3f * SawBL(ph, 10);
+        }
+
+        SweepReson(z, 3000f, 1200f, 3.2f, 0.7f); BitCrush(z, 8);
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; z[i] *= MathF.Exp(-t / 0.12f) * (0.7f + 0.3f * MathF.Sin(MathF.Tau * 160f * t)); }
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) outBuf[i] = z[i] * 0.6f;
+        MixInto(outBuf, Crack(n, 4000f, 0.010f, 0.35f, 50), 0, 1f);
+        MixInto(outBuf, Debris(n, 600f, 4000f, 0.12f, 0.3f, 51), 0, 1f);
+        SoftClip(outBuf, 1.4f);
+        float[] mix = Reverb(outBuf, 0.14f, 0.20f, 1f); Limit(mix, 0.95f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A fire round igniting on the hull: a low whoosh + a small boom + a bright crackle tail.</summary>
+    private static float[] FireHit()
+    {
+        int n = (int)(SampleRate * 0.32f);
+        var whoosh = new float[n];
+        for (int i = 0; i < n; i++) whoosh[i] = Noise(i / (float)SampleRate + 60f);
+        LowPass(whoosh, 3200f, 2);                                       // a brighter whoosh — fire reads in the mids, not the sub
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; outBuf[i] = whoosh[i] * 1.3f * (Math.Clamp(t / 0.02f, 0f, 1f) * MathF.Exp(-t / 0.16f)); }
+        MixInto(outBuf, Boom(n, 150f, 95f, 0.10f, 55f, 0.18f), 0, 1f);   // just a small thump under the flames, not a sub bomb
+        MixInto(outBuf, Debris(n, 1400f, 7000f, 0.18f, 0.6f, 61), 0, 1f); // the loud bright crackle is the body of the fire
+        SoftClip(outBuf, 1.2f);
+        float[] mix = Reverb(outBuf, 0.14f, 0.18f, 1f); Limit(mix, 0.95f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A flak/scatter round landing: a crack + a loud mid debris burst + a light boom (~0.6 s).</summary>
+    private static float[] FlakImpact()
+    {
+        int n = (int)(SampleRate * 0.6f);
+        var outBuf = Crack(n, 3500f, 0.012f, 0.5f, 25);
+        MixInto(outBuf, Boom(n, 270f, 130f, 0.10f, 110f, 0.30f), 0, 1f);
+        MixInto(outBuf, Debris(n, 350f, 3000f, 0.30f, 0.70f, 26), 0, 1f);
+        SoftClip(outBuf, 1.1f);
+        float[] mix = Reverb(outBuf, 0.16f, 0.22f, 1f); Limit(mix, 0.97f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>The big ship-breakup explosion: a small boom + a LOUD bright debris crackle + a low rumble (~2 s,
+    /// debris-heavy like FTL). Held for an actual kill, not per-hit.</summary>
+    private static float[] Explosion()
+    {
+        int n = (int)(SampleRate * 2.0f);
+        var outBuf = Crack(n, 5200f, 0.016f, 0.5f, 22);
+        MixInto(outBuf, Boom(n, 150f, 46f, 0.5f, 38f, 0.32f), 0, 1f);
+        MixInto(outBuf, Debris(n, 450f, 7800f, 0.9f, 0.9f, 23), 0, 1f);
+        MixInto(outBuf, Debris(n, 130f, 480f, 1.2f, 0.4f, 24), 0, 1f);
+        SoftClip(outBuf, 1.1f);
+        float[] mix = Reverb(outBuf, 0.30f, 0.20f, 1f); Limit(mix, 0.97f); Normalize(mix, 0.9f); return mix;
+    }
+
+    // ===== READY CUES (matched to FTL's measured references) =====
+
+    /// <summary>The jump-cleared bell — matched to FTL's bell.ogg: one mellow strike ~474 Hz, instant attack, a long
+    /// ring (a couple of fast-decaying overtones + a tiny noise strike for the mallet), gently resonant-filtered.</summary>
+    private static float[] JumpChargedBell()
+    {
+        int n = (int)(SampleRate * 1.35f); const float f = 474f; var outBuf = new float[n];
+        int a = Math.Max(1, (int)(0.0015f * SampleRate));
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float tone = MathF.Sin(MathF.Tau * f * t)
+                + 0.28f * MathF.Sin(MathF.Tau * 2f * f * t) * MathF.Exp(-t / 0.25f)
+                + 0.08f * MathF.Sin(MathF.Tau * 3.1f * f * t) * MathF.Exp(-t / 0.08f);
+            float env = MathF.Exp(-t / 0.48f) * (i < a ? i / (float)a : 1f);
+            outBuf[i] = tone * env * 0.42f;
+        }
+
+        int m = (int)(0.01f * SampleRate);
+        var strike = new float[m];
+        for (int i = 0; i < m; i++) { float t = i / (float)SampleRate; strike[i] = Noise(t + 3f) * MathF.Exp(-t / 0.003f); }
+        strike = HighPass(strike, 3000f);
+        for (int i = 0; i < m; i++) outBuf[i] += strike[i] * 0.15f;
+        ResonantLowPass(outBuf, 3200f, 1.0f);
+        float[] mix = Reverb(outBuf, 0.32f, 0.22f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>The weapon-ready chime — matched to FTL's WeaponReady2: a short RISING chirp 366→754 Hz that swells
+    /// to ~0.12 s then releases (+ an octave for sheen).</summary>
+    private static float[] WeaponReadyChime()
+    {
+        int n = (int)(SampleRate * 0.42f); var outBuf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = 366f + (754f - 366f) * Math.Clamp(t / 0.30f, 0f, 1f); ph += MathF.Tau * f / SampleRate;
+            float tone = MathF.Sin(ph) + 0.3f * MathF.Sin(2f * ph);
+            float env = Math.Clamp(t / 0.12f, 0f, 1f) * MathF.Exp(-MathF.Max(t - 0.12f, 0f) / 0.18f);
+            outBuf[i] = tone * env * 0.4f;
+        }
+
+        ResonantLowPass(outBuf, 4000f, 1.5f);
+        float[] mix = Reverb(outBuf, 0.18f, 0.22f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    // ===== CREW VOICES (a glottal source through resonant FORMANTS = a stylized voice; matched to FTL's measured crew) =====
+
+    /// <summary>A voiced glottal source at a (possibly gliding) pitch: a band-limited saw + a warm soft-square — the
+    /// raw buzz the formants then shape into a vowel.</summary>
+    private static float[] Glottal(Func<float, float> freq, int n)
+    {
+        var outBuf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate; ph += MathF.Tau * MathF.Max(0f, freq(t)) / SampleRate;
+            outBuf[i] = SawBL(ph, 20) * 0.7f + MathF.Tanh(MathF.Sin(ph) * 1.4f) * 0.3f;   // soft_square = non-normalized tanh, like the lab
+        }
+
+        return outBuf;
+    }
+
+    /// <summary>Sum a few resonant-lowpass peaks (center, amp, q) over a source = a crude but convincing vowel.</summary>
+    private static float[] Formants(float[] src, (float f, float amp, float q)[] specs)
+    {
+        var outBuf = new float[src.Length];
+        foreach ((float f, float amp, float q) in specs)
+        {
+            var band = (float[])src.Clone();
+            ResonantLowPass(band, f, q);
+            for (int i = 0; i < outBuf.Length; i++) outBuf[i] += band[i] * amp;
+        }
+
+        return outBuf;
+    }
+
+    /// <summary>A death cry: a descending "ah" vowel with a breath under it.</summary>
+    private static float[] CrewDown()
+    {
+        int n = (int)(SampleRate * 0.5f);
+        float[] voc = Formants(Glottal(t => 420f - 170f * Math.Clamp(t / 0.45f, 0f, 1f), n),
+            new[] { (650f, 0.5f, 6f), (1080f, 0.35f, 6f), (2600f, 0.15f, 5f) });
+        var breath = new float[n];
+        for (int i = 0; i < n; i++) breath[i] = Noise(i / (float)SampleRate + 60f);
+        breath = HighPass(breath, 2000f);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float env = Math.Clamp(t / 0.02f, 0f, 1f) * MathF.Exp(-t / 0.32f);
+            outBuf[i] = SoftClipSample(voc[i] * env * 0.5f, 1.2f) + breath[i] * MathF.Exp(-t / 0.10f) * 0.05f;
+        }
+
+        float[] mix = Reverb(outBuf, 0.16f, 0.18f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A quick wince "ungh".</summary>
+    private static float[] CrewWound()
+    {
+        int n = (int)(SampleRate * 0.2f);
+        float[] voc = Formants(Glottal(t => 380f - 120f * Math.Clamp(t / 0.18f, 0f, 1f), n),
+            new[] { (700f, 0.5f, 6f), (1150f, 0.35f, 6f) });
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; outBuf[i] = SoftClipSample(voc[i] * Math.Clamp(t / 0.012f, 0f, 1f) * MathF.Exp(-t / 0.10f) * 0.5f, 1.2f); }
+        float[] mix = Reverb(outBuf, 0.12f, 0.14f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A short neutral "uh".</summary>
+    private static float[] BarkHuman()
+    {
+        int n = (int)(SampleRate * 0.13f);
+        float[] voc = Formants(Glottal(t => 210f - 20f * Math.Clamp(t / 0.13f, 0f, 1f), n),
+            new[] { (650f, 0.5f, 7f), (1100f, 0.4f, 7f) });
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; outBuf[i] = SoftClipSample(voc[i] * Math.Clamp(t / 0.012f, 0f, 1f) * MathF.Exp(-t / 0.09f) * 0.5f, 1.2f); }
+        float[] mix = Reverb(outBuf, 0.08f, 0.12f, 1f); Limit(mix, 0.85f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A robotic vocoded blip: brighter formants + bitcrush + a 2-step pitch.</summary>
+    private static float[] BarkEngi()
+    {
+        int n = (int)(SampleRate * 0.15f);
+        float[] voc = Formants(Glottal(t => 240f + 40f * (MathF.Sin(MathF.Tau * 40f * t) > 0f ? 1f : 0f), n),
+            new[] { (900f, 0.5f, 8f), (1600f, 0.4f, 8f) });
+        BitCrush(voc, 7);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; outBuf[i] = SoftClipSample(voc[i] * Math.Clamp(t / 0.008f, 0f, 1f) * MathF.Exp(-t / 0.11f) * 0.45f, 1.2f); }
+        float[] mix = Reverb(outBuf, 0.08f, 0.12f, 1f); Limit(mix, 0.85f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A clicky chitter: a vowel gated into rapid clicks + a hiss.</summary>
+    private static float[] BarkMantis()
+    {
+        int n = (int)(SampleRate * 0.14f);
+        float[] voc = Formants(Glottal(t => 320f - 40f * Math.Clamp(t / 0.14f, 0f, 1f), n),
+            new[] { (800f, 0.5f, 7f), (1500f, 0.4f, 6f) });
+        var hiss = new float[n];
+        for (int i = 0; i < n; i++) hiss[i] = Noise(i / (float)SampleRate + 61f);
+        hiss = HighPass(hiss, 3000f);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float gate = MathF.Sin(MathF.Tau * 55f * t) > 0f ? 1f : 0f;
+            float v = voc[i] * gate + hiss[i] * gate * MathF.Exp(-t / 0.10f) * 0.15f;
+            outBuf[i] = SoftClipSample(v * Math.Clamp(t / 0.008f, 0f, 1f) * MathF.Exp(-t / 0.10f) * 0.5f, 1.3f);
+        }
+
+        float[] mix = Reverb(outBuf, 0.08f, 0.12f, 1f); Limit(mix, 0.85f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A deep gravelly rumble.</summary>
+    private static float[] BarkRock()
+    {
+        int n = (int)(SampleRate * 0.2f);
+        float[] voc = Formants(Glottal(t => 120f - 25f * Math.Clamp(t / 0.2f, 0f, 1f), n),
+            new[] { (400f, 0.6f, 5f), (800f, 0.3f, 5f) });
+        var gravel = new float[n];
+        for (int i = 0; i < n; i++) gravel[i] = Noise(i / (float)SampleRate + 62f);
+        LowPass(gravel, 600f, 2);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float env = Math.Clamp(t / 0.02f, 0f, 1f) * MathF.Exp(-t / 0.15f);
+            outBuf[i] = SoftClipSample(voc[i] * env * 0.5f + gravel[i] * MathF.Exp(-t / 0.14f) * 0.2f, 1.4f);
+        }
+
+        float[] mix = Reverb(outBuf, 0.12f, 0.16f, 1f); Limit(mix, 0.88f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>A bright energy vocal: rising, shimmery (an octave-triple sheen on top).</summary>
+    private static float[] BarkZoltan()
+    {
+        int n = (int)(SampleRate * 0.16f);
+        float[] voc = Formants(Glottal(t => 400f + 60f * Math.Clamp(t / 0.16f, 0f, 1f), n),
+            new[] { (1400f, 0.5f, 6f), (2600f, 0.3f, 5f) });
+        var outBuf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = 400f + 60f * Math.Clamp(t / 0.16f, 0f, 1f); ph += MathF.Tau * (f * 3f) / SampleRate;
+            float shimmer = MathF.Sin(ph) * MathF.Exp(-t / 0.10f) * 0.1f;
+            float env = Math.Clamp(t / 0.006f, 0f, 1f) * MathF.Exp(-t / 0.11f);
+            outBuf[i] = SoftClipSample((voc[i] + shimmer) * env * 0.45f, 1.2f);
+        }
+
+        float[] mix = Reverb(outBuf, 0.12f, 0.20f, 1f); Limit(mix, 0.85f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>Scale a buffer so its peak sits exactly at <paramref name="peak"/> (up OR down) — the lab's per-file
+    /// normalize, so the quieter voiced/impact cues land at a consistent level. (<see cref="Limit"/> only scales down.)</summary>
+    private static void Normalize(float[] buf, float peak)
+    {
+        float pk = 0f;
+        foreach (float v in buf) pk = MathF.Max(pk, MathF.Abs(v));
+        if (pk > 1e-9f)
+        {
+            float g = peak / pk;
+            for (int i = 0; i < buf.Length; i++) buf[i] *= g;
+        }
+    }
+
+    /// <summary>Per-sample tanh soft-clip (normalized) — the scalar form of <see cref="SoftClip"/>.</summary>
+    private static float SoftClipSample(float x, float drive) => MathF.Tanh(x * drive) / MathF.Tanh(drive);
+
+    /// <summary>Headless DEBUG dump: render the new procedural weapon voices straight to 16-bit mono WAVs
+    /// (no window / audio device needed), so the C# synthesis can be A/B'd against the Python lab versions.
+    /// Invoked via the <c>--dump-sfx &lt;dir&gt;</c> command line.</summary>
+    public static void DumpSfx(string dir)
+    {
+        System.IO.Directory.CreateDirectory(dir);
+        (string name, float[] buf)[] items =
+        {
+            ("laser", LaserShot(false)), ("enemy-laser", LaserShot(true)), ("beam", BeamShot()),
+            ("ion", IonShot()), ("fire", FireShot()), ("flak", FlakShot()),
+            ("kinetic", KineticShot()), ("missile", MissileShot()), ("pike", PikeShot()),
+            // layered impacts
+            ("hull-hit", HullHit(20)), ("shield-hit", ShieldHit()), ("heavy-boom", HeavyBoom()),
+            ("ion-hit", IonHit()), ("fire-hit", FireHit()), ("flak-impact", FlakImpact()), ("explosion", Explosion()),
+            // crew voices
+            ("crew-down", CrewDown()), ("crew-wound", CrewWound()), ("bark-human", BarkHuman()),
+            ("bark-engi", BarkEngi()), ("bark-mantis", BarkMantis()), ("bark-rock", BarkRock()), ("bark-zoltan", BarkZoltan()),
+            // ready cues
+            ("jump-charged", JumpChargedBell()), ("weapon-ready", WeaponReadyChime()),
+        };
+        foreach ((string name, float[] buf) in items)
+        {
+            WriteWav(System.IO.Path.Combine(dir, "cs-" + name + ".wav"), buf);
+            System.Console.WriteLine($"cs-{name}: {buf.Length / (float)SampleRate:0.00}s");
+        }
+    }
+
+    private static void WriteWav(string path, float[] buf)
+    {
+        int dataBytes = buf.Length * 2;
+        using var w = new System.IO.BinaryWriter(System.IO.File.Create(path));
+        w.Write(System.Text.Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + dataBytes);
+        w.Write(System.Text.Encoding.ASCII.GetBytes("WAVE"));
+        w.Write(System.Text.Encoding.ASCII.GetBytes("fmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
+        w.Write(SampleRate); w.Write(SampleRate * 2); w.Write((short)2); w.Write((short)16);
+        w.Write(System.Text.Encoding.ASCII.GetBytes("data")); w.Write(dataBytes);
+        foreach (float v in buf) w.Write((short)(Math.Clamp(v, -1f, 1f) * 32767f));
     }
 
     /// <summary>Add <paramref name="src"/> into <paramref name="dst"/> at a sample offset (e.g. layering a crisp
