@@ -53,6 +53,12 @@ public sealed class SoundDirector
     private readonly SoundEffect _crewWound;
     private readonly SoundEffect _crewDown;
     private readonly SoundEffect _o2Alarm;       // life-support warning when air runs low
+    private readonly SoundEffect _alarmFire;     // a room caught fire aboard your ship
+    private readonly SoundEffect _alarmLowHull;  // hull integrity critical
+    private readonly SoundEffect _alarmBoarders; // intruders aboard
+    private readonly SoundEffect _alarmPoison;   // a toxic atmosphere aboard
+    private readonly SoundEffect _airVent;       // a room depressurizing — air rushing out to space
+    private readonly SoundEffect _airFill;       // a room re-pressurizing — air rushing back in
     private readonly SoundEffect _buy;           // a store purchase confirm (cha-ching)
     private readonly SoundEffect _upgrade;       // a system refit / power-up
     private readonly SoundEffect _barkHuman;     // per-species voices on the crew comm chip
@@ -78,6 +84,10 @@ public sealed class SoundDirector
     private int _previousCommSerial;
     private int _previousScrap;
     private bool _previousLowO2;
+    private bool _previousFire;
+    private bool _previousPoison;
+    private bool _previousLowHull;
+    private bool _previousVenting;
     private int _livingCrew = -1;
     private HashSet<string> _lowCrew = new();
     private int _previousEnemyHull = int.MaxValue;       // last combat-frame enemy hull, so a kill (->0) rings the ship-breakup boom (a surrender clears at hull>0 and stays quiet)
@@ -176,6 +186,16 @@ public sealed class SoundDirector
         _o2Alarm = Synth(0.6f, t =>
             Sine(t, t % 0.3f < 0.15f ? 494f : 370f) * 0.32f * Decay(t % 0.3f, 0.3f) * Attack(t, 0.008f)
             + Noise(t) * 0.04f * Decay(t, 0.6f));
+
+        // The new alert + atmosphere bank (built from the same layered/measured engine as the rest): each alarm
+        // has its own personality so you can tell a fire from boarders from a failing hull without looking, and
+        // the air whooshes voice a room venting to space vs. re-pressurizing.
+        _alarmFire = ToEffect(AlarmFire());
+        _alarmLowHull = ToEffect(AlarmLowHull());
+        _alarmBoarders = ToEffect(AlarmBoarders());
+        _alarmPoison = ToEffect(AlarmPoison());
+        _airVent = ToEffect(AirVent());
+        _airFill = ToEffect(AirFill());
 
         // A store purchase: two rising notes + a bright coin ring — a clean "cha-ching" confirm.
         _buy = Synth(0.22f, t =>
@@ -309,6 +329,32 @@ public sealed class SoundDirector
         foreach (RoomRuntime r in ship.Rooms)
         {
             if (r.Oxygen < GameSimulation.LowOxygenThreshold)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AnyRoomOnFire(ShipRuntime ship)
+    {
+        foreach (RoomRuntime r in ship.Rooms)
+        {
+            if (r.OnFire)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool AnyRoomPoisoned(ShipRuntime ship)
+    {
+        foreach (RoomRuntime r in ship.Rooms)
+        {
+            if (r.Poison >= 10f)   // PoisonHarmThreshold — a toxic atmosphere the crew can't fight, only vent
             {
                 return true;
             }
@@ -475,8 +521,8 @@ public sealed class SoundDirector
         int intruders = state.Intruders.Count;
         if (intruders > _previousIntruders)
         {
-            Play(_lockAlarm, 0.34f, 0.3f);
-            Play(_impactShip, 0.34f);
+            Play(_alarmBoarders, 0.42f);   // a dedicated hostile-boarder klaxon (was the generic lock alarm)
+            Play(_impactShip, 0.34f);      // + the thud of the pod slamming home
         }
 
         _previousIntruders = intruders;
@@ -495,6 +541,45 @@ public sealed class SoundDirector
         }
 
         _previousLowO2 = lowO2;
+
+        // Hazards aboard, each its own alarm the first frame it crosses into danger (mirrors the dash lamps).
+        ShipRuntime? ship = state.Ship;
+        bool fire = ship != null && AnyRoomOnFire(ship);
+        if (fire && !_previousFire)
+        {
+            Play(_alarmFire, 0.4f);
+        }
+
+        _previousFire = fire;
+
+        bool poison = ship != null && AnyRoomPoisoned(ship);
+        if (poison && !_previousPoison)
+        {
+            Play(_alarmPoison, 0.4f);
+        }
+
+        _previousPoison = poison;
+
+        bool lowHull = ship is { HullMax: > 0 } && ship.Hull <= ship.HullMax * 0.3f;
+        if (lowHull && !_previousLowHull)
+        {
+            Play(_alarmLowHull, 0.45f);
+        }
+
+        _previousLowHull = lowHull;
+
+        // Air moving: a room opening to space (depressurize, air rushing OUT) vs. sealing + re-pressurizing (air IN).
+        bool venting = _host.Sim.AnyVentOpen();
+        if (venting && !_previousVenting)
+        {
+            Play(_airVent, 0.4f);
+        }
+        else if (!venting && _previousVenting)
+        {
+            Play(_airFill, 0.38f);
+        }
+
+        _previousVenting = venting;
 
         // A store purchase: scrap dropping while docked at a supplier rings the buy confirm.
         int scrap = state.Ship?.Scrap ?? 0;
@@ -1144,6 +1229,126 @@ public sealed class SoundDirector
         float[] mix = Reverb(outBuf, 0.18f, 0.22f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
     }
 
+    // ===== ALARMS + ATMOSPHERE (each alarm its own personality; the air whooshes voice a room venting vs. filling) =====
+
+    /// <summary>Fire alarm: an urgent, bright, fast two-tone klaxon (9 Hz alternation) with a noise edge — hot + immediate.</summary>
+    private static float[] AlarmFire()
+    {
+        int n = (int)(SampleRate * 1.0f); var tone = new float[n]; var amp = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = MathF.Sin(MathF.Tau * 9f * t) > 0f ? 1170f : 815f; ph += MathF.Tau * f / SampleRate;
+            tone[i] = MathF.Tanh(MathF.Sin(ph) * 1.7f) * 0.5f + MathF.Sin(ph * 2f) * 0.08f;
+            amp[i] = 0.55f + 0.45f * MathF.Abs(MathF.Sin(MathF.Tau * 9f * t));
+        }
+
+        var edge = new float[n];
+        for (int i = 0; i < n; i++) edge[i] = Noise(i / (float)SampleRate + 70f);
+        edge = HighPass(edge, 4000f);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) outBuf[i] = (tone[i] + edge[i] * 0.05f) * amp[i];
+        ResonantLowPass(outBuf, 3200f, 1.6f); SoftClip(outBuf, 1.3f);
+        float[] mix = Reverb(outBuf, 0.12f, 0.12f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>Low-hull alarm: a deep, slow, ominous warble + a sub, swept resonant-low — the ship is failing.</summary>
+    private static float[] AlarmLowHull()
+    {
+        int n = (int)(SampleRate * 1.4f); var buf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float f = 138f + 16f * MathF.Sin(MathF.Tau * 5f * t); ph += MathF.Tau * f / SampleRate;
+            float tone = MathF.Tanh(MathF.Sin(ph) * 1.3f) * 0.5f + MathF.Sin(MathF.Tau * 69f * t) * 0.32f;
+            float amp = 0.45f + 0.55f * (0.5f + 0.5f * MathF.Sin(MathF.Tau * 1.7f * t));
+            buf[i] = tone * amp;
+        }
+
+        SweepReson(buf, 900f, 520f, 2.0f, 1f); SoftClip(buf, 1.5f);
+        float[] mix = Reverb(buf, 0.2f, 0.16f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>Boarder alarm: a hostile, gritty (bitcrushed) mid tone that bites downward on each ~0.34 s pulse.</summary>
+    private static float[] AlarmBoarders()
+    {
+        int n = (int)(SampleRate * 1.1f); var buf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float pp = (t % 0.34f) / 0.34f; float f = 640f - 180f * pp; ph += MathF.Tau * f / SampleRate;
+            buf[i] = SawBL(ph, 20) * 0.5f + MathF.Tanh(MathF.Sin(ph) * 1.6f) * 0.3f;
+        }
+
+        BitCrush(buf, 6);
+        for (int i = 0; i < n; i++) { float pp = (i / (float)SampleRate % 0.34f) / 0.34f; buf[i] *= MathF.Pow(Math.Clamp(1f - pp * 1.1f, 0f, 1f), 0.6f); }
+        ResonantLowPass(buf, 2200f, 2.2f); SoftClip(buf, 1.4f);
+        float[] mix = Reverb(buf, 0.14f, 0.16f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>Poison alarm: a sickly, queasy detuned beating pair (379/392 Hz) with a slow pitch wander + a toxic hiss.</summary>
+    private static float[] AlarmPoison()
+    {
+        int n = (int)(SampleRate * 1.2f); var buf = new float[n]; float pa = 0f, pb = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float wob = 1f + 0.012f * MathF.Sin(MathF.Tau * 3.1f * t);
+            pa += MathF.Tau * 379f * wob / SampleRate; pb += MathF.Tau * 392f * wob / SampleRate;
+            buf[i] = MathF.Tanh((MathF.Sin(pa) + MathF.Sin(pb)) * 1.2f) * 0.4f;
+        }
+
+        var hiss = new float[n];
+        for (int i = 0; i < n; i++) hiss[i] = Noise(i / (float)SampleRate + 71f);
+        hiss = HighPass(hiss, 1800f); LowPass(hiss, 6000f, 1);
+        var outBuf = new float[n];
+        for (int i = 0; i < n; i++) { float t = i / (float)SampleRate; float amp = 0.6f + 0.4f * (0.5f + 0.5f * MathF.Sin(MathF.Tau * 2.3f * t)); outBuf[i] = buf[i] * amp + hiss[i] * 0.06f; }
+        ResonantLowPass(outBuf, 2400f, 1.8f); SoftClip(outBuf, 1.2f);
+        float[] mix = Reverb(outBuf, 0.16f, 0.18f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>Depressurize whoosh: noise whose resonant cutoff falls 9 k→500 Hz as the room evacuates, + a falling
+    /// escape whistle, decaying — air rushing OUT to space.</summary>
+    private static float[] AirVent()
+    {
+        int n = (int)(SampleRate * 0.8f);
+        var body = new float[n];
+        for (int i = 0; i < n; i++) body[i] = Noise(i / (float)SampleRate + 72f);
+        SweepReson(body, 9000f, 500f, 1.2f, 0.7f);
+        var outBuf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float wf = 3000f - 2400f * Math.Clamp(t / 0.6f, 0f, 1f); ph += MathF.Tau * wf / SampleRate;
+            float whistle = MathF.Sin(ph) * MathF.Exp(-t / 0.4f) * 0.08f;
+            float amp = Math.Clamp(t / 0.02f, 0f, 1f) * MathF.Exp(-t / 0.45f);
+            outBuf[i] = (body[i] + whistle) * amp;
+        }
+
+        float[] mix = Reverb(outBuf, 0.12f, 0.14f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
+    /// <summary>Re-pressurize whoosh: noise whose resonant cutoff rises 500→6.5 k Hz (muffled→full), swelling then
+    /// settling, capped by a soft low pressure thud — air rushing IN.</summary>
+    private static float[] AirFill()
+    {
+        int n = (int)(SampleRate * 0.8f);
+        var body = new float[n];
+        for (int i = 0; i < n; i++) body[i] = Noise(i / (float)SampleRate + 73f);
+        SweepReson(body, 500f, 6500f, 1.1f, 1.4f);
+        var outBuf = new float[n]; float ph = 0f;
+        for (int i = 0; i < n; i++)
+        {
+            float t = i / (float)SampleRate;
+            float amp = Math.Clamp(t / 0.18f, 0f, 1f) * MathF.Exp(-MathF.Max(t - 0.2f, 0f) / 0.4f);
+            float tf = 120f - 40f * Math.Clamp(t / 0.1f, 0f, 1f); ph += MathF.Tau * tf / SampleRate;
+            float thud = MathF.Sin(ph) * MathF.Exp(-t / 0.12f) * 0.25f;
+            outBuf[i] = body[i] * amp * 0.9f + thud;
+        }
+
+        float[] mix = Reverb(outBuf, 0.12f, 0.14f, 1f); Limit(mix, 0.9f); Normalize(mix, 0.9f); return mix;
+    }
+
     // ===== CREW VOICES (a glottal source through resonant FORMANTS = a stylized voice; matched to FTL's measured crew) =====
 
     /// <summary>A voiced glottal source at a (possibly gliding) pitch: a band-limited saw + a warm soft-square — the
@@ -1323,6 +1528,9 @@ public sealed class SoundDirector
             ("bark-engi", BarkEngi()), ("bark-mantis", BarkMantis()), ("bark-rock", BarkRock()), ("bark-zoltan", BarkZoltan()),
             // ready cues
             ("jump-charged", JumpChargedBell()), ("weapon-ready", WeaponReadyChime()),
+            // alarms + atmosphere
+            ("alarm-fire", AlarmFire()), ("alarm-lowhull", AlarmLowHull()), ("alarm-boarders", AlarmBoarders()),
+            ("alarm-poison", AlarmPoison()), ("air-vent", AirVent()), ("air-fill", AirFill()),
         };
         foreach ((string name, float[] buf) in items)
         {
