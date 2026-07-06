@@ -756,9 +756,7 @@ public sealed class SoundDirector
         bool ringingAllowed = state.Phase == GamePhase.Combat && _previousPhase == GamePhase.Combat;
         for (int i = 0; i < count; i++)
         {
-            WeaponRuntime w = ship!.Weapons[i];
-            WeaponDef? def = _host.Sim.Weapon(w.WeaponId);
-            bool ready = w.Armed && def is { Cooldown: > 0f } && w.Charge >= def.Cooldown;
+            bool ready = _host.Sim.WeaponReady(i);   // the sim's one readiness authority
             if (ready && !_weaponPrimed[i] && ringingAllowed)
             {
                 Play(_weaponReady, 0.30f, (i % 2) * 0.05f);   // tiny per-slot detune so a synchronized pair doesn't phase-flam
