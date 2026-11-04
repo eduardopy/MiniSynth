@@ -26,7 +26,7 @@ namespace LanternFlight.MonoGame.Core;
 /// Decoding goes through NAudio/MediaFoundation into a SoundEffect, because MonoGame's Song pipeline
 /// cannot read loose files reliably on DesktopGL.
 /// </summary>
-public sealed class MusicDirector : IDisposable
+public sealed partial class MusicDirector : IDisposable
 {
     private const float FadeSeconds = 1.2f;       // mood bloom + track crossfade time
     private const float SelectInterval = 0.25f;   // how often desired track/mood is re-evaluated
@@ -84,6 +84,7 @@ public sealed class MusicDirector : IDisposable
     private float _select;
     private bool _enabled = true;
     private float _volume = 0.45f;
+    private float _transientDuck;
 
     private MusicDirector(SimulationHost host) => _host = host;
 
@@ -125,6 +126,8 @@ public sealed class MusicDirector : IDisposable
     /// RECURSIVELY so a folder of organised subfolders (e.g. <c>01-lumentide/…</c>) is found.</summary>
     private static string? FindMusicDir()
     {
+        string? configured = LocalAudioLibrary.FindConfiguredMusic([AppContext.BaseDirectory, Environment.CurrentDirectory]);
+        if (configured != null) return configured;
         static bool HasAudio(string dir) =>
             Directory.Exists(dir) && Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Any(IsAudio);
 
@@ -164,6 +167,7 @@ public sealed class MusicDirector : IDisposable
 
             var director = new MusicDirector(host);
             director.Scan(dir);
+            Console.WriteLine($"[music] {director._tracks.Count} sector tracks / {director._titles.Count} title tracks from {dir}");
             return director.TrackCount == 0 ? null : director;
         }
         catch
@@ -266,8 +270,9 @@ public sealed class MusicDirector : IDisposable
 
     // ----- per-frame drive -----
 
-    public void Update(float dt)
+    public void Update(float dt, float transientDuck = 0)
     {
+        _transientDuck += (Math.Clamp(transientDuck, 0, .25f) - _transientDuck) * (1 - MathF.Exp(-dt * 18));
         if (!_enabled)
         {
             return;
@@ -420,6 +425,7 @@ public sealed class MusicDirector : IDisposable
 
     private void BeginSwitch(Track track)
     {
+        DisposePending();
         _pending = new Pending
         {
             Track = track,
@@ -430,6 +436,7 @@ public sealed class MusicDirector : IDisposable
 
     private void StartTrack(Track track, SoundEffect explore, SoundEffect? layer)
     {
+        Console.WriteLine($"[music] playing {Path.GetFileName(track.Explore)} / {(layer == null ? "solo" : track.LayerAdditive ? "additive layer" : "battle crossfade")}");
         RetireCurrent();   // the old song keeps playing as it fades out under the new one
 
         _track = track;
@@ -501,7 +508,7 @@ public sealed class MusicDirector : IDisposable
         _fades.Clear();
         _track = null;
         _mood = Mood.None;
-        _pending = null;
+        DisposePending();
         _exploreGain = _layerGain = _exploreTarget = _layerTarget = 0f;
     }
 
@@ -524,7 +531,7 @@ public sealed class MusicDirector : IDisposable
 
         try
         {
-            inst.Volume = Math.Clamp(gain * _volume, 0f, 1f);
+            inst.Volume = Math.Clamp(gain * _volume * (1 - _transientDuck), 0f, 1f);
         }
         catch
         {
@@ -553,7 +560,8 @@ public sealed class MusicDirector : IDisposable
     {
         try
         {
-            using var reader = new MediaFoundationReader(path);
+            using WaveStream reader = Path.GetExtension(path).Equals(".wav", StringComparison.OrdinalIgnoreCase)
+                ? new WaveFileReader(path) : new MediaFoundationReader(path);
             using var ms = new MemoryStream();
             WaveFileWriter.WriteWavFileToStream(ms, reader);
             ms.Position = 0;

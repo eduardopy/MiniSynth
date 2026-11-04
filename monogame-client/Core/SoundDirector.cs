@@ -8,12 +8,11 @@ namespace LanternFlight.MonoGame.Core;
 /// impacts, the firing-solution alarm, pause ticks, jumps, and run outcomes.
 /// Construction is fail-soft: with no audio device the game stays silent and alive.
 /// </summary>
-public sealed class SoundDirector
+public sealed partial class SoundDirector
 {
     private const int SampleRate = 44100;   // CD-rate: smoother highs, far less of the old 22k aliasing buzz
 
     private readonly SimulationHost _host;
-    private readonly SoundEffect _click;
 
     // Weapon + impact voices are POOLS of 3 variants each, picked at random per shot — exactly how FTL works,
     // where every category ships 3 samples (laser_3/3b/3c, kernel_launch1/2/3, IonHitShip1/2/3) so a volley
@@ -45,11 +44,9 @@ public sealed class SoundDirector
     private readonly SoundEffect _jump;
     private readonly SoundEffect _jumpPull;
     private readonly SoundEffect _jumpReady;     // the FTL "you're cleared to jump" bell (matched to FTL's bell.ogg)
-    private readonly SoundEffect _weaponReady;   // a weapon finishing its charge — a short rising ready-chime
     private readonly SoundEffect _salvage;
     private readonly SoundEffect _victory;
     private readonly SoundEffect _defeat;
-    private readonly SoundEffect _heavySwitch;
     private readonly SoundEffect _retune;
     private readonly SoundEffect _hailSting;
     private readonly SoundEffect _teletype;
@@ -77,12 +74,10 @@ public sealed class SoundDirector
     private bool _bedStarted;
     private float _engineVol;
 
-    private int _lastPulseId;
     private GamePhase _previousPhase;
     private bool _previousPaused;
     private float _previousCharge;
     private int _previousBeaconIndex;
-    private bool _previousFleeing;
     private int _previousIntruders;
     private bool _previousHail;
     private int _previousCommSerial;
@@ -94,8 +89,6 @@ public sealed class SoundDirector
     private bool _previousVenting;
     private int _livingCrew = -1;
     private HashSet<string> _lowCrew = new();
-    private int _previousEnemyHull = int.MaxValue;       // last combat-frame enemy hull, so a kill (->0) rings the ship-breakup boom (a surrender clears at hull>0 and stays quiet)
-    private bool[] _weaponPrimed = Array.Empty<bool>();  // per-slot "was ready last frame", to ring the chime only on the rising edge a weapon finishes charging
     private int _previousShieldLayers = -1;              // full player shield layers last frame (-1 = uninitialised); rings the down/up stings on a change to/from zero
 
     private SoundDirector(SimulationHost host)
@@ -105,7 +98,6 @@ public sealed class SoundDirector
         _previousBeaconIndex = host.State.BeaconIndex;
         _previousScrap = host.State.Ship?.Scrap ?? 0;
 
-        _click = Synth(0.035f, t => Sine(t, 2100f) * Decay(t, 0.035f) * 0.5f);
         // Hybrid weapon voices (our layered character, pulled to FTL's brightness + length) — each a POOL of 3
         // seed-varied variants, picked at random per shot so a volley doesn't machine-gun the same sample.
         _playerFire = Pool(v => LaserShot(false, v));
@@ -147,10 +139,8 @@ public sealed class SoundDirector
             (Sine(t, 82f) * 0.7f + Noise(t) * 0.28f) * Decay(t, 0.07f)                          // the lever throw clunk
             + Sine(t, Sweep(t, 0.8f, 150f, 560f)) * 0.32f * Attack(t, 0.14f) * Decay(t, 0.8f)    // the drive spooling up
             + Sine(t, Sweep(t, 0.8f, 74f, 280f)) * 0.18f * Attack(t, 0.14f) * Decay(t, 0.8f));   // a sub-octave for weight
-        // The jump-cleared bell + the weapon-ready chime, matched to FTL's measured references (bell.ogg /
-        // WeaponReady2). The bell is one mellow strike ~474 Hz with a long ring; the chime a short rising swell.
+        // The jump-cleared bell is one mellow strike with a long ring; battery readiness has its own quiet notice lane.
         _jumpReady = ToEffect(JumpChargedBell());
-        _weaponReady = ToEffect(WeaponReadyChime());
         _salvage = Synth(0.28f, t => Sine(t, t < 0.12f ? 660f : 990f) * Decay(t % 0.14f, 0.14f) * 0.45f);
         _victory = Synth(0.55f, t => Sine(t, t < 0.16f ? 523f : t < 0.32f ? 659f : 784f) * Decay(t % 0.18f, 0.20f) * 0.5f);
         _defeat = Synth(0.65f, t => Saw(t, 88f) * (1f - t / 0.65f) * 0.45f);
@@ -158,10 +148,6 @@ public sealed class SoundDirector
         // The desk's voice: a paddle throw is a contact tick over a low thunk; a
         // retune is snow with a falling whistle; a hail is a two-tone comm chirp
         // arriving through static.
-        _heavySwitch = Synth(0.09f, t =>
-            Sine(t, 1750f) * Decay(t, 0.012f) * 0.5f +
-            Sine(t, 132f) * Decay(t, 0.09f) * 0.85f +
-            Noise(t) * 0.12f * Decay(t, 0.03f));
         _retune = Synth(0.34f, t =>
             Noise(t) * 0.5f * Decay(t, 0.34f) +
             Sine(t, Sweep(t, 0.34f, 1400f, 240f)) * 0.2f * Decay(t, 0.30f));
@@ -223,6 +209,12 @@ public sealed class SoundDirector
         _barkZoltan = ToEffect(BarkZoltan());
 
         _engineHum = TryLoop(ToEffect(EngineBed()));
+        InitializeMechanisms();
+        InitializeCabinAudio();
+        InitializeDroneDeck();
+        InitializeFrontierAudio();
+        InitializeSignalAudio();
+        InitializeCloakAudio();
     }
 
     private static SoundEffectInstance? TryLoop(SoundEffect effect)
@@ -255,13 +247,13 @@ public sealed class SoundDirector
 
     public void PlayClick()
     {
-        Play(_click, 0.35f);
+        PlayControl(_panelKeys, PanelKeyGain);
     }
 
     /// <summary>A physical key or paddle on the desk being thrown.</summary>
     public void PlayHeavySwitch()
     {
-        Play(_heavySwitch, 0.5f);
+        PlayControl(_switchKeys, IronKeyGain, -.025f);
     }
 
     /// <summary>A tube acquiring a new signal.</summary>
@@ -368,16 +360,25 @@ public sealed class SoundDirector
         Play(_teletype, 0.4f);
     }
 
-    public void Update()
+    public void Update(float dt = 1f / 60f, bool cabinActive = true, bool concealWager = false, bool controlForeground = true)
     {
+        UpdateEffectVoices(controlForeground);
+        UpdateControlAudio(dt, controlForeground);
+        UpdatePowerAudio(dt, cabinActive && controlForeground);
         RunState state = _host.State;
-
-        UpdateBed(state);
-
-        UpdateWeaponReady(state);
-        if (state.Phase == GamePhase.Combat && state.Enemy is not null)
+        UpdateContactOutcomeSound(dt, cabinActive);
+        UpdateCloakAudio(dt, cabinActive && controlForeground && !concealWager);
+        UpdateCabinAudio(state, dt, cabinActive);
+        UpdateBed(state, dt, cabinActive);
+        UpdateFrontierAudio(state, cabinActive);
+        if (!cabinActive) { UpdateBridgeSignals(dt, false); return; }
+        if (concealWager)
         {
-            _previousEnemyHull = state.Enemy.Hull;   // remember the live hull so a kill (->0) can ring the breakup boom at resolution
+            // The sealed cartridge owns the outcome beat; hull alarms and the defeat sting must not spoil it.
+            _previousPhase = state.Phase; _previousScrap = state.Ship?.Scrap ?? 0;
+            _previousLowHull = state.Ship is { HullMax: > 0 } s && s.Hull <= s.HullMax * .3f;
+            UpdateBridgeSignals(dt, false);
+            return;
         }
 
         // The comm chip opening: a squawk through static, pitched up for your own
@@ -443,19 +444,31 @@ public sealed class SoundDirector
 
         foreach (CombatPulse pulse in _host.Pulses)
         {
-            if (pulse.Id > _lastPulseId)
+            if (PlayContactDeparture(pulse)) continue;
+            CombatSoundPlan plan = CombatPresentation.Read(pulse, _host.Sim);
+            if (!pulse.FirePlayed && pulse.LocalAge >= 0f)
             {
-                _lastPulseId = pulse.Id;
+                pulse.FirePlayed = true;
                 // A small per-shot detune spreads a volley; enemy fire sits a touch lower than yours.
                 float pitch = (pulse.Shot % 3 - 1) * 0.06f + (pulse.FromEnemy ? -0.18f : 0.04f);
-                PlayPool(FireVoice(pulse.Kind, pulse.FromEnemy), 0.28f, Math.Clamp(pitch, -1f, 1f));
+                if (plan.Weapon)
+                {
+                    PlayBattleCue(FireVoice(pulse.Kind, pulse.FromEnemy), "fire:" + pulse.Kind, .28f * plan.FireGain,
+                        Math.Clamp(pitch, -1f, 1f), plan.Pan);
+                    if (plan.LocalMount) PlayMountCoupling(pulse.Kind, plan.Pan);
+                }
             }
 
-            if (!pulse.ImpactPlayed && pulse.Age >= 0.16f)
+            if (!pulse.ImpactPlayed && pulse.LocalAge >= CombatPulse.TravelSeconds)
             {
                 pulse.ImpactPlayed = true;
-                (SoundEffect[] pool, float vol) = ImpactVoice(pulse.Kind, pulse.TargetKey, pulse.FromEnemy);
-                PlayPool(pool, vol, pulse.FromEnemy ? -0.12f : 0f);
+                if (pulse.Hit)
+                {
+                    (SoundEffect[] pool, float vol) = ImpactVoice(pulse.Kind, pulse.TargetKey, pulse.FromEnemy);
+                    PlayBattleCue(pool, "hit:" + pulse.Kind, vol * plan.ImpactGain, pulse.FromEnemy ? -.12f : 0, plan.ImpactPan);
+                    if (pulse.FromEnemy && pulse.TargetKey != "shield-bubble") PlayHullCoupling(plan.ImpactPan);
+                }
+                else if (pulse.FromEnemy && plan.Weapon) PlayNearMiss(plan.ImpactPan);
             }
         }
 
@@ -464,17 +477,18 @@ public sealed class SoundDirector
             switch (state.Phase)
             {
                 case GamePhase.Combat:
-                    Play(_lockAlarm, 0.30f);
-                    _previousEnemyHull = int.MaxValue;   // fresh fight — don't let a prior kill's 0-hull leak into this resolution
+                    PlayWarning(_lockAlarm, 0.30f);
                     break;
                 case GamePhase.Reward when _previousPhase == GamePhase.Combat:
-                    if (_previousEnemyHull <= 0)
+                    if (CombatPresentation.Destroyed(state))
                     {
-                        Play(_shipExplode, 0.5f);        // the enemy ship broke up (a real kill; a surrender clears at hull>0 and stays quiet)
+                        QueueContactBreakupSound();
                     }
-
-                    Play(_salvage, 0.40f);
-                    Play(_jumpReady, 0.42f);             // combat's over, the drive's clear — you may jump out (FTL's post-fight bell)
+                    else
+                    {
+                        Play(_salvage, 0.40f);
+                        Play(_jumpReady, 0.42f);
+                    }
                     break;
                 case GamePhase.Victory:
                     Play(_victory, 0.45f);
@@ -496,23 +510,15 @@ public sealed class SoundDirector
         float charge = state.Phase == GamePhase.Combat ? _host.Sim.EnemyWeaponCharge() : 0f;
         if (charge > 0.85f && _previousCharge <= 0.85f)
         {
-            Play(_lockAlarm, 0.28f);
+            PlayWarning(_lockAlarm, 0.28f);
         }
 
         _previousCharge = charge;
 
-        bool fleeing = state.Phase == GamePhase.Combat && _host.Sim.EnemyFleeing();
-        if (fleeing && !_previousFleeing)
-        {
-            Play(_lockAlarm, 0.30f, -0.25f);
-        }
-
-        _previousFleeing = fleeing;
-
         bool hail = _host.Sim.HasActiveSurrenderOffer();
         if (hail && !_previousHail)
         {
-            Play(_hailSting, 0.5f);
+            PlayWarning(_hailSting, 0.5f);
         }
 
         _previousHail = hail;
@@ -520,7 +526,7 @@ public sealed class SoundDirector
         int intruders = state.Intruders.Count;
         if (intruders > _previousIntruders)
         {
-            Play(_alarmBoarders, 0.42f);   // a dedicated hostile-boarder klaxon (was the generic lock alarm)
+            PlayWarning(_alarmBoarders, 0.42f);   // a dedicated hostile-boarder klaxon (was the generic lock alarm)
             PlayPool(_impactShip, 0.34f);  // + the thud of the pod slamming home
         }
 
@@ -536,7 +542,7 @@ public sealed class SoundDirector
         bool lowO2 = state.Ship != null && (state.Ship.Oxygen < 40f || AnyRoomLowOxygen(state.Ship));
         if (lowO2 && !_previousLowO2)
         {
-            Play(_o2Alarm, 0.4f);
+            PlayWarning(_o2Alarm, 0.4f);
         }
 
         _previousLowO2 = lowO2;
@@ -546,7 +552,7 @@ public sealed class SoundDirector
         bool fire = ship != null && AnyRoomOnFire(ship);
         if (fire && !_previousFire)
         {
-            Play(_alarmFire, 0.4f);
+            PlayWarning(_alarmFire, 0.4f);
         }
 
         _previousFire = fire;
@@ -554,7 +560,7 @@ public sealed class SoundDirector
         bool poison = ship != null && AnyRoomPoisoned(ship);
         if (poison && !_previousPoison)
         {
-            Play(_alarmPoison, 0.4f);
+            PlayWarning(_alarmPoison, 0.4f);
         }
 
         _previousPoison = poison;
@@ -562,7 +568,7 @@ public sealed class SoundDirector
         bool lowHull = ship is { HullMax: > 0 } && ship.Hull <= ship.HullMax * 0.3f;
         if (lowHull && !_previousLowHull)
         {
-            Play(_alarmLowHull, 0.45f);
+            PlayWarning(_alarmLowHull, 0.45f);
         }
 
         _previousLowHull = lowHull;
@@ -592,15 +598,18 @@ public sealed class SoundDirector
         {
             if (shieldLayers == 0 && _previousShieldLayers > 0)
             {
-                Play(_shieldDown, 0.42f);
+                _shieldDownPending = true;
             }
             else if (shieldLayers > 0 && _previousShieldLayers == 0)
             {
+                _shieldDownPending = false;
                 Play(_shieldUp, 0.38f);
             }
 
             _previousShieldLayers = shieldLayers;
         }
+        if (_shieldDownPending && !_host.Pulses.Any(p => CombatPresentation.ShieldShot(p) && p.LocalAge < CombatPulse.TravelSeconds))
+        { _shieldDownPending = false; Play(_shieldDown, .42f); }
 
         // A store purchase: scrap dropping while docked at a supplier rings the buy confirm.
         int scrap = state.Ship?.Scrap ?? 0;
@@ -610,6 +619,7 @@ public sealed class SoundDirector
         }
 
         _previousScrap = scrap;
+        UpdateBridgeSignals(dt, controlForeground);
     }
 
     /// <summary>
@@ -617,7 +627,7 @@ public sealed class SoundDirector
     /// fight and a hard burn. Silent in the yard and on the end cards. Volumes are
     /// eased so nothing snaps on or off. Kept quiet and low - presence, not noise.
     /// </summary>
-    private void UpdateBed(RunState state)
+    private void UpdateBed(RunState state, float dt, bool cabinActive)
     {
         if (_engineHum is null)
         {
@@ -633,6 +643,8 @@ public sealed class SoundDirector
         // No always-on idle: a quiet cabin stays quiet. The engine bed rises only when the drive is
         // actually working — a fight, a hard burn, or a fuel-dump sprint — and decays back to silence.
         float engineTarget = 0f;
+        if (state.LocalTransit is { } transit)
+            engineTarget = .035f * MathF.Sin(MathF.PI * Math.Clamp(transit.Elapsed / GameSimulation.LocalTravelSeconds, 0, 1));
         if (state.Phase == GamePhase.Combat)
         {
             engineTarget = 0.055f;
@@ -648,8 +660,9 @@ public sealed class SoundDirector
             engineTarget += 0.03f;
         }
 
-        _engineVol += (engineTarget - _engineVol) * 0.05f;
-        SetLoopVolume(_engineHum, _engineVol);
+        if (!cabinActive || state.Paused) engineTarget = 0;
+        _engineVol += (engineTarget - _engineVol) * PresentationTiming.Blend(.05f, dt);
+        SetLoopVolume(_engineHum, _engineVol * _cloakAcoustics.EngineScale);
     }
 
     private static void TryStartLoop(SoundEffectInstance? instance)
@@ -664,7 +677,7 @@ public sealed class SoundDirector
         }
     }
 
-    private static void SetLoopVolume(SoundEffectInstance? instance, float volume)
+    private void SetLoopVolume(SoundEffectInstance? instance, float volume)
     {
         if (instance is null)
         {
@@ -673,23 +686,11 @@ public sealed class SoundDirector
 
         try
         {
-            instance.Volume = Math.Clamp(volume, 0f, 1f);
+            instance.Volume = EffectGain(volume);
         }
         catch
         {
             // Ignore: volume control is best-effort.
-        }
-    }
-
-    private static void Play(SoundEffect effect, float volume, float pitch = 0f)
-    {
-        try
-        {
-            effect.Play(volume, pitch, 0f);
-        }
-        catch
-        {
-            // A failed one-shot must never take the frame down.
         }
     }
 
@@ -707,8 +708,7 @@ public sealed class SoundDirector
         }
     }
 
-    /// <summary>The fire voice for a weapon family. Laser and any non-weapon pulse
-    /// (boarders/hazard/stress) fall back to the generic pew, which is itself a laser.</summary>
+    /// <summary>The existing weapon-family bank. The caller excludes non-weapon telemetry.</summary>
     private SoundEffect[] FireVoice(string kind, bool fromEnemy) => kind switch
     {
         "beam" => _fireBeam,
@@ -738,32 +738,6 @@ public sealed class SoundDirector
             "flak" => (_impactFlak, 0.40f),
             _ => (fromEnemy ? _impactShip : _impactEnemy, 0.38f),
         };
-    }
-
-    /// <summary>Rings the weapon-ready chime once on the rising edge a player weapon finishes charging
-    /// (Armed && Charge ≥ Cooldown). Only while already in a fight, and never on the frame combat opens — so a
-    /// pre-igniter / warm-rack gun that starts hot doesn't chime on entry. Charge zeroes on fire, so every
-    /// recharge re-arms the edge, exactly like FTL's per-weapon ready blip.</summary>
-    private void UpdateWeaponReady(RunState state)
-    {
-        ShipRuntime? ship = state.Ship;
-        int count = ship?.Weapons.Count ?? 0;
-        if (_weaponPrimed.Length != count)
-        {
-            Array.Resize(ref _weaponPrimed, count);
-        }
-
-        bool ringingAllowed = state.Phase == GamePhase.Combat && _previousPhase == GamePhase.Combat;
-        for (int i = 0; i < count; i++)
-        {
-            bool ready = _host.Sim.WeaponReady(i);   // the sim's one readiness authority
-            if (ready && !_weaponPrimed[i] && ringingAllowed)
-            {
-                Play(_weaponReady, 0.30f, (i % 2) * 0.05f);   // tiny per-slot detune so a synchronized pair doesn't phase-flam
-            }
-
-            _weaponPrimed[i] = ready;
-        }
     }
 
     // ----- synthesis -----
