@@ -732,7 +732,7 @@ public sealed partial class SoundDirector
 
         return kind switch
         {
-            "missile" or "bomb" or "kinetic" => (_impactBoom, 0.42f),
+            "missile" or "bomb" or "kinetic" or "flashover" => (_impactBoom, 0.42f),
             "ion" => (_impactIonHit, 0.30f),
             "fire" => (_impactFireHit, 0.34f),
             "flak" => (_impactFlak, 0.40f),
