@@ -515,7 +515,7 @@ public sealed partial class SoundDirector
 
         _previousCharge = charge;
 
-        bool hail = _host.Sim.HasActiveSurrenderOffer();
+        bool hail = _host.Sim.HasActiveSurrenderOffer() || _host.Sim.PursuitSignal || _host.Sim.HasOpenPursuitHail;
         if (hail && !_previousHail)
         {
             PlayWarning(_hailSting, 0.5f);
