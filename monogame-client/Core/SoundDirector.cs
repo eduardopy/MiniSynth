@@ -3,8 +3,8 @@ using Microsoft.Xna.Framework.Audio;
 namespace LanternFlight.MonoGame.Core;
 
 /// <summary>
-/// Procedural audio: every cue is synthesized PCM at startup (the client ships zero
-/// assets, sound included). Watches the simulation each frame and voices weapon fire,
+/// Mixes the authored flight bank with procedural controls and system feedback.
+/// Watches the simulation each frame and voices weapon fire,
 /// impacts, the firing-solution alarm, pause ticks, jumps, and run outcomes.
 /// Construction is fail-soft: with no audio device the game stays silent and alive.
 /// </summary>
@@ -41,6 +41,9 @@ public sealed partial class SoundDirector
 
     private readonly SoundEffect _lockAlarm;
     private readonly SoundEffect _pauseTick;
+    private readonly FlightSoundBank _flightSounds = new();
+    private readonly SoundEffect[] _fireBomb, _impactBoomFar, _impactIonShield;
+    private readonly SoundEffect _contactJump;
     private readonly SoundEffect _jump;
     private readonly SoundEffect _jumpPull;
     private readonly SoundEffect _jumpReady;     // the FTL "you're cleared to jump" bell (matched to FTL's bell.ogg)
@@ -51,8 +54,8 @@ public sealed partial class SoundDirector
     private readonly SoundEffect _hailSting;
     private readonly SoundEffect _teletype;
     private readonly SoundEffect _commSquawk;
-    private readonly SoundEffect _crewWound;
-    private readonly SoundEffect _crewDown;
+    private readonly SoundEffect[] _crewWound;
+    private readonly SoundEffect[] _crewDown;
     private readonly SoundEffect _o2Alarm;       // life-support warning when air runs low
     private readonly SoundEffect _alarmFire;     // a room caught fire aboard your ship
     private readonly SoundEffect _alarmLowHull;  // hull integrity critical
@@ -98,117 +101,59 @@ public sealed partial class SoundDirector
         _previousBeaconIndex = host.State.BeaconIndex;
         _previousScrap = host.State.Ship?.Scrap ?? 0;
 
-        // Hybrid weapon voices (our layered character, pulled to FTL's brightness + length) — each a POOL of 3
-        // seed-varied variants, picked at random per shot so a volley doesn't machine-gun the same sample.
-        _playerFire = Pool(v => LaserShot(false, v));
-        _enemyFire = Pool(v => LaserShot(true, v));
-        // Layered hull hits (FTL ~70% sub/low + a debris tail): a sharp CRACK + a low BOOM body + a broadband
-        // DEBRIS tail. Player vs enemy use different seed bases; each pools 3 variants.
-        _impactEnemy = Pool(v => HullHit(20 + v * 10));
-        _impactShip = Pool(v => HullHit(70 + v * 10));
+        _playerFire = _flightSounds.Variants("laser");
+        _enemyFire = _flightSounds.Variants("enemy-laser");
+        _impactEnemy = _flightSounds.Variants("hull-hit-far");
+        _impactShip = _flightSounds.Variants("hull-hit");
+        _fireBeam = _flightSounds.Variants("beam");
+        _fireIon = _flightSounds.Variants("ion");
+        _fireFire = _flightSounds.Variants("fire");
+        _fireFlak = _flightSounds.Variants("flak");
+        _fireKinetic = _flightSounds.Variants("kinetic");
+        _fireMissile = _flightSounds.Variants("missile");
+        _fireBomb = _flightSounds.Variants("bomb");
+        _firePike = _flightSounds.Variants("pike");
+        _impactShield = _flightSounds.Variants("shield-hit");
+        _impactBoom = _flightSounds.Variants("heavy-boom");
+        _impactBoomFar = _flightSounds.Variants("heavy-boom-far");
+        _impactIonShield = _flightSounds.Variants("ion-shield-hit");
+        _impactIonHit = _flightSounds.Variants("ion-hit");
+        _impactFireHit = _flightSounds.Variants("fire-hit");
+        _impactFlak = _flightSounds.Variants("flak-impact");
+        _crewWound = _flightSounds.Variants("crew-wound");
+        _crewDown = _flightSounds.Variants("crew-down");
 
-        // The weapon families (beam sear / ion zap / fire whoosh / flak scatter / kinetic slug / missile launch /
-        // pike pierce), each categorically distinct and each a 3-variant pool.
-        _fireBeam = Pool(BeamShot);
-        _fireIon = Pool(IonShot);
-        _fireFire = Pool(FireShot);
-        _fireFlak = Pool(FlakShot);
-        _fireKinetic = Pool(KineticShot);
-        _fireMissile = Pool(MissileShot);
-        _firePike = Pool(PikeShot);
-
-        // Impacts that read the weapon, all rebuilt in the layered (crack + body + tail) style. A shield layer
-        // pops with a low wobble swell + a light tick; a heavy round (missile/bomb/kinetic) lands a punchy low
-        // boom; ion settles into an electric zap; fire ignites with a crackling whoosh; flak scatters a mid
-        // burst. Everything else uses the layered hull thud above. The big ship-breakup boom is held for kills.
-        _impactShield = Pool(ShieldHit);
-        _impactBoom = Pool(HeavyBoom);
-        _impactIonHit = Pool(IonHit);
-        _impactFireHit = Pool(FireHit);
-        _impactFlak = Pool(FlakImpact);
-        _shipExplode = ToEffect(Explosion());
-        // Shield STATE stings (separate from the per-hit ripple): the shields fully collapsing vs coming back.
-        _shieldDown = ToEffect(ShieldDown());
-        _shieldUp = ToEffect(ShieldUp());
-        _lockAlarm = Synth(0.30f, t => Square(t, t % 0.15f < 0.075f ? 760f : 580f) * 0.25f * Attack(t, 0.02f));
-        _pauseTick = Synth(0.05f, t => Sine(t, 1350f) * Decay(t, 0.05f) * 0.35f);
-        _jump = Synth(0.32f, t => (Sine(t, Sweep(t, 0.32f, 180f, 860f)) * 0.6f + Noise(t) * 0.18f) * Decay(t, 0.32f));
-        // Hauling the FTL throw: a heavy lever CLUNK, then the drive winding up — a rising hum + a sub-octave
-        // for weight, swelling in as the spool builds. (The arrival warp is the separate _jump above.)
-        _jumpPull = Synth(0.8f, t =>
-            (Sine(t, 82f) * 0.7f + Noise(t) * 0.28f) * Decay(t, 0.07f)                          // the lever throw clunk
-            + Sine(t, Sweep(t, 0.8f, 150f, 560f)) * 0.32f * Attack(t, 0.14f) * Decay(t, 0.8f)    // the drive spooling up
-            + Sine(t, Sweep(t, 0.8f, 74f, 280f)) * 0.18f * Attack(t, 0.14f) * Decay(t, 0.8f));   // a sub-octave for weight
-        // The jump-cleared bell is one mellow strike with a long ring; battery readiness has its own quiet notice lane.
-        _jumpReady = ToEffect(JumpChargedBell());
-        _salvage = Synth(0.28f, t => Sine(t, t < 0.12f ? 660f : 990f) * Decay(t % 0.14f, 0.14f) * 0.45f);
-        _victory = Synth(0.55f, t => Sine(t, t < 0.16f ? 523f : t < 0.32f ? 659f : 784f) * Decay(t % 0.18f, 0.20f) * 0.5f);
-        _defeat = Synth(0.65f, t => Saw(t, 88f) * (1f - t / 0.65f) * 0.45f);
-
-        // The desk's voice: a paddle throw is a contact tick over a low thunk; a
-        // retune is snow with a falling whistle; a hail is a two-tone comm chirp
-        // arriving through static.
-        _retune = Synth(0.34f, t =>
-            Noise(t) * 0.5f * Decay(t, 0.34f) +
-            Sine(t, Sweep(t, 0.34f, 1400f, 240f)) * 0.2f * Decay(t, 0.30f));
-        _hailSting = Synth(0.42f, t =>
-            Sine(t, t < 0.14f ? 622f : t < 0.27f ? 466f : 622f) * Decay(t % 0.14f, 0.15f) * 0.4f +
-            Noise(t) * 0.05f);
-
-        // The teletype: a short clatter of struck keys as the dispatch prints.
-        _teletype = Synth(0.46f, t =>
-        {
-            float strike = t % 0.052f;
-            return (Sine(t, 1900f) * 0.5f + Noise(t) * 0.5f) * Decay(strike, 0.014f) * 0.4f;
-        });
-
-        // The comm squawk: a contact opening the channel, static breaking into a chirp.
-        _commSquawk = Synth(0.16f, t =>
-            Noise(t) * 0.4f * Decay(t, 0.05f) +
-            Sine(t, t < 0.06f ? 0f : 880f) * Decay(t % 0.05f, 0.06f) * 0.3f);
-
-        // A hand taking a bad wound / going down — re-done as SHORT VOCAL CRIES (FTL's crew are voiced, not
-        // musical tones): a glottal source through resonant FORMANTS = a stylized "ungh" wince and a descending
-        // "ah" death cry with a breath under it.
-        _crewWound = ToEffect(CrewWound());
-        _crewDown = ToEffect(CrewDown());
-
-        // O2 warning: a two-tone life-support klaxon with a breathy hiss beneath — distinct from the higher
-        // combat lock alarm.
-        _o2Alarm = Synth(0.6f, t =>
-            Sine(t, t % 0.3f < 0.15f ? 494f : 370f) * 0.32f * Decay(t % 0.3f, 0.3f) * Attack(t, 0.008f)
-            + Noise(t) * 0.04f * Decay(t, 0.6f));
-
-        // The new alert + atmosphere bank (built from the same layered/measured engine as the rest): each alarm
-        // has its own personality so you can tell a fire from boarders from a failing hull without looking, and
-        // the air whooshes voice a room venting to space vs. re-pressurizing.
-        _alarmFire = ToEffect(AlarmFire());
-        _alarmLowHull = ToEffect(AlarmLowHull());
-        _alarmBoarders = ToEffect(AlarmBoarders());
-        _alarmPoison = ToEffect(AlarmPoison());
-        _airVent = ToEffect(AirVent());
-        _airFill = ToEffect(AirFill());
-
-        // A store purchase: two rising notes + a bright coin ring — a clean "cha-ching" confirm.
-        _buy = Synth(0.22f, t =>
-            ((t < 0.07f ? Sine(t, 784f) * Decay(t, 0.08f) : Sine(t, 1175f) * Decay(t - 0.07f, 0.15f)) * 0.42f
-            + Sine(t, 2350f) * 0.10f * Decay(t, 0.06f)) * Attack(t, 0.004f));
-
-        // A system refit: a rising power-up sweep + an octave blooming above it — "system online".
-        _upgrade = Synth(0.5f, t =>
-            (Sine(t, Sweep(t, 0.35f, 300f, 760f)) * 0.36f + Sine(t, Sweep(t, 0.35f, 600f, 1520f)) * 0.14f)
-            * Attack(t, 0.02f) * Decay(t, 0.5f));
-
-        // Per-species voices for the crew comm chip — a quick voiced syllable that reads as "who just spoke",
-        // each its own pitch/formants/articulation: human a neutral "uh", Engi a bitcrushed vocoder blip,
-        // Mantis a gated chitter, Rock a deep gravelly rumble, Zoltan a bright rising shimmer.
-        _barkHuman = ToEffect(BarkHuman());
-        _barkEngi = ToEffect(BarkEngi());
-        _barkMantis = ToEffect(BarkMantis());
-        _barkRock = ToEffect(BarkRock());
-        _barkZoltan = ToEffect(BarkZoltan());
-
-        _engineHum = TryLoop(ToEffect(EngineBed()));
+        _shipExplode = _flightSounds.Load("explosion");
+        _shieldDown = _flightSounds.Load("shield-down");
+        _shieldUp = _flightSounds.Load("shield-up");
+        _lockAlarm = _flightSounds.Load("lock-alarm");
+        _pauseTick = _flightSounds.Load("pause-tick");
+        _jump = _flightSounds.Load("jump");
+        _contactJump = _flightSounds.Load("contact-jump");
+        _jumpPull = _flightSounds.Load("jump-pull");
+        _jumpReady = _flightSounds.Load("jump-ready");
+        _salvage = _flightSounds.Load("salvage");
+        _victory = _flightSounds.Load("victory");
+        _defeat = _flightSounds.Load("defeat");
+        _retune = _flightSounds.Load("retune");
+        _hailSting = _flightSounds.Load("hail");
+        _teletype = _flightSounds.Load("teletype");
+        _commSquawk = _flightSounds.Load("comm-squawk");
+        _o2Alarm = _flightSounds.Load("alarm-oxygen");
+        _alarmFire = _flightSounds.Load("alarm-fire");
+        _alarmLowHull = _flightSounds.Load("alarm-lowhull");
+        _alarmBoarders = _flightSounds.Load("alarm-boarders");
+        _alarmPoison = _flightSounds.Load("alarm-poison");
+        _airVent = _flightSounds.Load("air-vent");
+        _airFill = _flightSounds.Load("air-fill");
+        _buy = _flightSounds.Load("purchase");
+        _upgrade = _flightSounds.Load("upgrade");
+        _barkHuman = _flightSounds.Load("bark-human");
+        _barkEngi = _flightSounds.Load("bark-engi");
+        _barkMantis = _flightSounds.Load("bark-mantis");
+        _barkRock = _flightSounds.Load("bark-rock");
+        _barkZoltan = _flightSounds.Load("bark-zoltan");
+        _engineHum = TryLoop(_flightSounds.Load("loop-engine-bed"));
         InitializeMechanisms();
         InitializeCabinAudio();
         InitializeDroneDeck();
@@ -416,7 +361,7 @@ public sealed partial class SoundDirector
                 lowNow.Add(c.Id);
                 if (!_lowCrew.Contains(c.Id))
                 {
-                    Play(_crewWound, 0.28f);
+                    PlayPool(_crewWound, 0.28f);
                 }
             }
         }
@@ -436,7 +381,7 @@ public sealed partial class SoundDirector
 
         if (_livingCrew >= 0 && living < _livingCrew)
         {
-            Play(_crewDown, 0.5f);
+            PlayPool(_crewDown, 0.5f);
         }
 
         _livingCrew = living;
@@ -717,7 +662,8 @@ public sealed partial class SoundDirector
         "flak" => _fireFlak,
         "kinetic" => _fireKinetic,
         "pike" => _firePike,
-        "missile" or "bomb" => _fireMissile,
+        "bomb" => _fireBomb,
+        "missile" => _fireMissile,
         _ => fromEnemy ? _enemyFire : _playerFire,
     };
 
@@ -727,12 +673,12 @@ public sealed partial class SoundDirector
     {
         if (targetKey == "shield-bubble")
         {
-            return (_impactShield, 0.30f);
+            return (kind == "ion" ? _impactIonShield : _impactShield, 0.30f);
         }
 
         return kind switch
         {
-            "missile" or "bomb" or "kinetic" or "flashover" => (_impactBoom, 0.42f),
+            "missile" or "bomb" or "kinetic" or "flashover" => (fromEnemy ? _impactBoom : _impactBoomFar, 0.42f),
             "ion" => (_impactIonHit, 0.30f),
             "fire" => (_impactFireHit, 0.34f),
             "flak" => (_impactFlak, 0.40f),
