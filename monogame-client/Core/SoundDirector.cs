@@ -533,7 +533,7 @@ public sealed partial class SoundDirector
         // Shields fully collapsing vs coming back online — the dramatic STATE stings (separate from the per-hit
         // ripple), wired to the integer shield-layer count crossing to / from zero. Seeded silently on the first
         // frame so a fresh run charging its shields from 0 doesn't ring shields-up on startup.
-        int shieldLayers = ship != null ? (int)MathF.Floor(ship.ShieldBubble) : _previousShieldLayers;
+        int shieldLayers = ship != null ? _host.Sim.PlayerShieldLayersUp : _previousShieldLayers;
         if (_previousShieldLayers < 0)
         {
             _previousShieldLayers = Math.Max(0, shieldLayers);
