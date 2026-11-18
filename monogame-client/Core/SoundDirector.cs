@@ -11,13 +11,13 @@ namespace LanternFlight.MonoGame.Core;
 /// </summary>
 public sealed partial class SoundDirector
 {
-    private readonly SimulationHost _host;
+    internal readonly SimulationHost _host;
 
     // Weapon + impact voices are POOLS of 3 variants each, picked at random per shot — exactly how FTL works,
     // where every category ships 3 samples (laser_3/3b/3c, kernel_launch1/2/3, IonHitShip1/2/3) so a volley
     // never machine-guns the same sample. Variants differ in their noise/transient SEED; a small per-shot pitch
     // jitter rides on top. Laser (and any non-weapon pulse) falls back to the generic _playerFire/_enemyFire pool.
-    private readonly SoundEffect[] _playerFire;
+    internal readonly SoundEffect[] _playerFire;
     private readonly SoundEffect[] _enemyFire;
     private readonly SoundEffect[] _impactEnemy;
     private readonly SoundEffect[] _impactShip;
@@ -55,7 +55,7 @@ public sealed partial class SoundDirector
     private readonly SoundEffect _commSquawk;
     private readonly SoundEffect[] _crewWound;
     private readonly SoundEffect[] _crewDown;
-    private readonly SoundEffect _o2Alarm;       // life-support warning when air runs low
+    internal readonly SoundEffect _o2Alarm;       // life-support warning when air runs low
     private readonly SoundEffect _alarmFire;     // a room caught fire aboard your ship
     private readonly SoundEffect _alarmLowHull;  // hull integrity critical
     private readonly SoundEffect _alarmBoarders; // intruders aboard
@@ -72,9 +72,9 @@ public sealed partial class SoundDirector
 
     // The bed: a low engine rumble under everything, its volume riding the state.
     // (The CRT whine was removed - an 8kHz tone just read as a piercing whine.)
-    private readonly SoundEffectInstance? _engineHum;
+    internal readonly SoundEffectInstance? _engineHum;
     private bool _bedStarted;
-    private float _engineVol;
+    internal float _engineVol;
 
     private GamePhase _previousPhase;
     private bool _previousPaused;
@@ -686,7 +686,7 @@ public sealed partial class SoundDirector
     }
 
     /// <summary>Quantise a float buffer to 16-bit PCM (with a touch of headroom) and wrap it as a SoundEffect.</summary>
-    private static SoundEffect ToEffect(float[] buf)
+    internal static SoundEffect ToEffect(float[] buf)
     {
         var data = new byte[buf.Length * 2];
         for (int i = 0; i < buf.Length; i++)

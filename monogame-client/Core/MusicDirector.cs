@@ -35,7 +35,7 @@ public sealed partial class MusicDirector : IDisposable
 
     /// <summary>One composition: an explore loop + an optional battle layer (a combat-stem to add, or a
     /// full battle loop to crossfade to). Title and standalone (e.g. Victory) tracks carry no layer.</summary>
-    private sealed class Track
+    internal sealed class Track
     {
         public required string Key;
         public required string Explore;
@@ -62,8 +62,8 @@ public sealed partial class MusicDirector : IDisposable
 
     private static readonly string[] AudioExt = [".ogg", ".mp3", ".wma", ".wav"];
 
-    private readonly List<Track> _tracks = [];   // game tracks (explore / battle / standalone)
-    private readonly List<Track> _titles = [];   // title-screen / main-theme tracks
+    internal readonly List<Track> _tracks = [];   // game tracks (explore / battle / standalone)
+    internal readonly List<Track> _titles = [];   // title-screen / main-theme tracks
     private readonly HashSet<string> _themeKeys = new(StringComparer.OrdinalIgnoreCase);  // songs used as the menu theme
     private readonly List<Fade> _fades = [];     // instances crossfading out
     private readonly SimulationHost _host;
@@ -86,7 +86,7 @@ public sealed partial class MusicDirector : IDisposable
     private float _volume = 0.45f;
     private float _transientDuck;
 
-    private MusicDirector(SimulationHost host) => _host = host;
+    internal MusicDirector(SimulationHost host) => _host = host;
 
     public int TrackCount => _tracks.Count + _titles.Count;
 
@@ -124,7 +124,7 @@ public sealed partial class MusicDirector : IDisposable
 
     /// <summary>Finds the drop-in folder by walking up from both the exe dir and the working dir; scans
     /// RECURSIVELY so a folder of organised subfolders (e.g. <c>01-lumentide/…</c>) is found.</summary>
-    private static string? FindMusicDir()
+    internal static string? FindMusicDir()
     {
         string? configured = LocalAudioLibrary.FindConfiguredMusic([AppContext.BaseDirectory, Environment.CurrentDirectory]);
         if (configured != null) return configured;
@@ -178,7 +178,7 @@ public sealed partial class MusicDirector : IDisposable
 
     /// <summary>Scans recursively, de-dupes by filename (a loose copy and a subfolder copy collapse to one),
     /// and groups files into tracks by their letters-only key.</summary>
-    private void Scan(string dir)
+    internal void Scan(string dir)
     {
         var groups = new Dictionary<string, (string? explore, string? battle, string? combat, string? solo)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -510,6 +510,19 @@ public sealed partial class MusicDirector : IDisposable
         _mood = Mood.None;
         DisposePending();
         _exploreGain = _layerGain = _exploreTarget = _layerTarget = 0f;
+    }
+
+    private void DisposePending()
+    {
+        if (_pending is not { } pending) return;
+        _pending = null;
+        static void Release(Task<SoundEffect?> task) => _ = task.ContinueWith(done =>
+        {
+            if (done.IsCompletedSuccessfully) done.Result?.Dispose();
+            else _ = done.Exception;
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        Release(pending.Explore);
+        if (pending.Layer != null) Release(pending.Layer);
     }
 
     private void ApplyVolumes()
