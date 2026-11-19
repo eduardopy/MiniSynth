@@ -20,25 +20,6 @@ internal static partial class SoundSynthesis
         return buf;
     }
 
-    /// <summary>A phase-accumulating tone: integrates the instantaneous frequency so a fast pitch sweep glides
-    /// cleanly instead of the chirpy artifacts of the old f(t)*t shortcut. <paramref name="osc"/> takes the
-    /// running phase (radians) + time; <paramref name="amp"/> shapes the envelope. This is what gives the blaster
-    /// its smooth metallic plunge.</summary>
-    private static float[] RenderTone(float seconds, Func<float, float> freq, Func<float, float> amp, Func<float, float, float> osc)
-    {
-        int samples = (int)(SampleRate * seconds);
-        var buf = new float[samples];
-        float phase = 0f;
-        for (int i = 0; i < samples; i++)
-        {
-            float t = i / (float)SampleRate;
-            phase += MathF.Tau * MathF.Max(0f, freq(t)) / SampleRate;
-            buf[i] = osc(phase, t) * amp(t);
-        }
-
-        return buf;
-    }
-
     /// <summary>Soft (tanh) saturation: rounds peaks into a fatter, punchier body instead of harsh digital
     /// clipping. Drive &gt; 1 pushes harder. This is most of what makes a slug or a boom land.</summary>
     private static void SoftClip(float[] buf, float drive)
@@ -243,21 +224,10 @@ internal static partial class SoundSynthesis
         return MathF.Sin(MathF.Tau * frequency * t) >= 0f ? 1f : -1f;
     }
 
-    private static float Saw(float t, float frequency)
-    {
-        float phase = t * frequency % 1f;
-        return phase * 2f - 1f;
-    }
-
     /// <summary>Linear frequency sweep across the sound's duration.</summary>
     private static float Sweep(float t, float seconds, float from, float to)
     {
         return from + (to - from) * Math.Clamp(t / seconds, 0f, 1f);
-    }
-
-    private static float Decay(float t, float seconds)
-    {
-        return MathF.Max(0f, 1f - t / seconds);
     }
 
     private static float Attack(float t, float seconds)
