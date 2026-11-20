@@ -219,11 +219,6 @@ internal static partial class SoundSynthesis
         return MathF.Sin(MathF.Tau * frequency * t);
     }
 
-    private static float Square(float t, float frequency)
-    {
-        return MathF.Sin(MathF.Tau * frequency * t) >= 0f ? 1f : -1f;
-    }
-
     /// <summary>Linear frequency sweep across the sound's duration.</summary>
     private static float Sweep(float t, float seconds, float from, float to)
     {
