@@ -19,7 +19,8 @@ the port is exact, bit for bit.
 | `Sound` | A buffer and its sample rate, with a fluent chain over `Dsp` |
 | `Patch` | A sound described in JSON: layers, pitch paths, envelopes, filters, effects |
 | `Sfx` | Ready-made sounds: laser, heavy laser, beam, ion, fire, flak, kinetic, missile, pike, hit, explosion |
-| `Wav` | 16-bit PCM bytes and mono WAV files |
+| `Wav` | 16-bit PCM bytes and WAV files, mono or stereo |
+| `Voices.Mixer` | Live playback: start, steer and stop voices from the game while the audio thread pulls samples |
 
 ## In code
 
@@ -105,17 +106,68 @@ effect.Play();
 
 For anything that takes a WAV file or stream, use `sound.SaveWav(path)` or `Wav.Write(stream, sound.Samples, sound.SampleRate)`.
 
+## Live playback
+
+`Mixer` plays sounds while the game runs. The game thread starts voices and changes them; the audio thread
+calls `Read` for the next block. Volume, pitch and pan changes glide over a few milliseconds, so nothing
+clicks, and a stop fades out.
+
+```csharp
+using MiniSynth.Voices;
+
+var mixer = new Mixer(sampleRate: 44100, channels: 2, maxVoices: 32);
+var music = mixer.Bus("music", volume: 0.6f);       // buses for settings sliders
+
+var shot = mixer.Play(Sfx.Laser(), pan: -0.3f, pitch: 1.05f);
+var alarm = mixer.Play(alarmSound, loop: true, bus: music);
+mixer.Play(Sfx.Kinetic(), delay: 0.12f);            // starts exactly 0.12 s later
+
+// A hum that follows the throttle.
+var engine = new OscillatorSource(p => Osc.SawBL(p, 10), 45f);
+var hum = mixer.Play(engine, volume: 0.3f);
+engine.Frequency = 45f + 40f * throttle;            // every frame
+
+alarm.Stop(fadeSeconds: 0.3f);
+music.Volume = settings.MusicVolume;
+```
+
+When more than `maxVoices` are playing, the oldest one-shot fades out to make room; loops go last.
+
+With MonoGame or FNA, feed it through a `DynamicSoundEffectInstance`:
+
+```csharp
+const int Frames = 1024;                            // about 23 ms at 44.1 kHz
+var floats = new float[Frames * 2];
+var bytes = new byte[Frames * 2 * 2];
+var stream = new DynamicSoundEffectInstance(44100, AudioChannels.Stereo);
+stream.BufferNeeded += (_, _) =>
+{
+    while (stream.PendingBufferCount < 3)               // a little queued ahead covers a slow frame
+    {
+        mixer.Read(floats);
+        Wav.ToPcm16(floats, bytes);
+        stream.SubmitBuffer(bytes);
+    }
+};
+stream.Play();
+```
+
+Three 1024-frame buffers is about 70 ms of latency; fewer is snappier but gaps sooner on a slow frame.
+`mixer.Render(seconds)` renders offline in the same blocks, which is how the tests check it.
+
 ## Hearing everything
 
 ```sh
 dotnet run --project samples/Preview -- out/ patches/
 ```
 
-That writes a WAV for every recipe and every patch into `out/`.
+That writes a WAV for every recipe and every patch into `out/`, plus `scene.wav`: three seconds of the live
+mixer with a throttled engine hum, panned shots and an explosion.
 
 ## Limits
 
-- Mono only, and rendered ahead of time. It isn't a real-time synth or a music sequencer.
+- Sounds are mono and rendered ahead of time; the mixer plays them live, in mono or stereo. It isn't a
+  music sequencer yet.
 - The plain low-pass and high-pass are one-pole filters (6 dB per octave). Use `passes` to steepen them, or
   the resonant filter for a sharper cut.
 - The resonant filter clamps its cutoff to a fifth of the sample rate to stay stable, so very high sweeps flatten out.
@@ -128,5 +180,6 @@ That writes a WAV for every recipe and every patch into `out/`.
 dotnet test
 ```
 
-Targets .NET 8. The tests cover the filters, the patch format, the WAV writer and the bit-for-bit match with
-REDSHIFT's original code.
+Targets .NET 8. The tests cover the filters, the patch format, the WAV writer, the live mixer (including
+playing from one thread while another reads, and identical output whatever the block size) and the
+bit-for-bit match with REDSHIFT's original code.
