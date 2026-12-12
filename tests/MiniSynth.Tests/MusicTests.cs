@@ -31,6 +31,45 @@ public class MusicTests
     }
 
     [Fact]
+    public async Task Layer_locks_even_when_started_while_the_audio_thread_reads()
+    {
+        var baseLoop = Pattern(Rate, _ => 1f);
+        var layer = Pattern(Rate, i => i % 100 == 0 ? 1f : 0f);
+        for (int attempt = 0; attempt < 20; attempt++)
+        {
+            var mixer = new Mixer(channels: 1);
+            var music = new MusicPlayer(mixer);
+            music.SetIntensity(1f);
+            var heard = new List<float>();
+            using var done = new CancellationTokenSource();
+            var audio = Task.Run(() =>
+            {
+                var block = new float[64];
+                int after = 0;   // keep reading a quarter second past the moment the track was started
+                while (after < Rate / 4)
+                {
+                    bool started = done.IsCancellationRequested;
+                    mixer.Read(block);
+                    heard.AddRange(block);
+                    if (started) after += block.Length;
+                }
+            });
+
+            await Task.Delay(attempt % 3);
+            music.Play(new MusicTrack("t", baseLoop, layer), fadeSeconds: 0f);
+            done.Cancel();
+            await audio;
+
+            int start = heard.FindIndex(v => v != 0f);
+            Assert.InRange(start, 0, heard.Count - Rate / 8);
+            for (int n = start + 500; n < heard.Count; n++)
+            {
+                Assert.Equal((n - start) % 100 == 0 ? 2f : 1f, heard[n], 5);
+            }
+        }
+    }
+
+    [Fact]
     public void Intensity_fades_the_layer_in_over_the_time_given()
     {
         var mixer = new Mixer(channels: 1);

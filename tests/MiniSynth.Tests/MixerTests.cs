@@ -258,7 +258,7 @@ public class MixerTests
     }
 
     [Fact]
-    public void Game_thread_can_play_while_the_audio_thread_reads()
+    public async Task Game_thread_can_play_while_the_audio_thread_reads()
     {
         var mixer = new Mixer(channels: 2, maxVoices: 16);
         var shot = Sfx.Snap(6000f, 0.01f, 0.5f, 1);
@@ -281,7 +281,7 @@ public class MixerTests
 
         SpinWait.SpinUntil(() => mixer.PlayingCount == 0, TimeSpan.FromSeconds(10));
         done.Cancel();
-        audio.Wait();
+        await audio;
         Assert.Equal(0, mixer.PlayingCount);
         Assert.All(voices, v => Assert.False(v.IsPlaying));
     }
