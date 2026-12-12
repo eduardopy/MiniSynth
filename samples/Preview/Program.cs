@@ -35,6 +35,7 @@ foreach (string arg in args.Skip(1))
 }
 
 SaveScene(Path.Combine(outDir, "scene.wav"));
+SaveMusic(Path.Combine(outDir, "music.wav"));
 return 0;
 
 // The live mixer, driven the way a game would drive it: calls between reads, one block at a time.
@@ -68,9 +69,90 @@ static void SaveScene(string path)
     Console.WriteLine($"{"scene",-12} {samples.Length / 2f / mixer.SampleRate,5:0.00} s  stereo, live mixer  {path}");
 }
 
+// The music player: two synthesised tracks, each a base loop and a drum layer. Explore, a fight swells in,
+// a stinger lands on the bar, the next track comes in on the bar, then everything fades.
+static void SaveMusic(string path)
+{
+    var mixer = new MiniSynth.Voices.Mixer(channels: 2);
+    var music = new MiniSynth.Music.MusicPlayer(mixer);
+    var first = Demo.Track("drift", bpm: 110f, root: 55f, minor: true);
+    var second = Demo.Track("rise", bpm: 110f, root: 73.42f, minor: false);
+    var output = new List<float>();
+    var block = new float[512 * 2];
+    double t = 0;
+    bool swelled = false, stung = false, switched = false, settled = false, ended = false;
+    music.Play(first, fadeSeconds: 1f);
+    while (t < 20)
+    {
+        if (!swelled && t >= 4) { music.SetIntensity(1f, 1.5f); swelled = true; }
+        if (!stung && t >= 7.2) { music.Stinger(Sfx.Explosion(), onBar: true, volume: 0.5f); stung = true; }
+        if (!switched && t >= 10) { music.Play(second, fadeSeconds: 1.5f, onBar: true); switched = true; }
+        if (!settled && t >= 14) { music.SetIntensity(0f, 2f); settled = true; }
+        if (!ended && t >= 17.5) { music.Stop(2f); ended = true; }
+        mixer.Read(block);
+        output.AddRange(block);
+        t += 512.0 / mixer.SampleRate;
+    }
+
+    var samples = output.ToArray();
+    Dsp.Limit(samples, 0.95f);
+    Wav.Save(path, samples, mixer.SampleRate, channels: 2);
+    Console.WriteLine($"{"music",-12} {samples.Length / 2f / mixer.SampleRate,5:0.00} s  stereo, music player  {path}");
+}
+
 void Save(string name, Sound sound)
 {
     string path = Path.Combine(outDir, name + ".wav");
     sound.SaveWav(path);
     Console.WriteLine($"{name,-12} {sound.Seconds,5:0.00} s  peak {Dsp.Peak(sound.Samples):0.00}  {path}");
+}
+
+/// <summary>Two-bar loops for the music demo, written with nothing but the library's own parts.</summary>
+static class Demo
+{
+    public static MiniSynth.Music.MusicTrack Track(string name, float bpm, float root, bool minor)
+    {
+        float beat = 60f / bpm;
+        float bars = 2f, seconds = beat * 4 * bars;
+        float third = minor ? 1.1892f : 1.2599f;
+        var pad = Sound.Silence(seconds);
+        float[] chordRoots = [1f, minor ? 0.8909f : 1.3348f];   // i-VI or I-IV, one chord per bar
+        for (int bar = 0; bar < 2; bar++)
+        {
+            foreach (float ratio in new[] { 1f, third, 1.4983f })
+            {
+                float hz = root * 4f * chordRoots[bar] * ratio;
+                var a = new Phase();
+                var b = new Phase();
+                var note = Sound.Render(beat * 4, (_, tt) => 0.5f * Osc.SawBL(a.Advance(hz, 44100), 8) + 0.5f * Osc.SawBL(b.Advance(hz * 1.004f, 44100), 8))
+                    .LowPass(1400f, 2).Shape(tt => Env.Adsr(tt, 0.3f, 0.5f, 0.7f, 0.4f, beat * 4 - 0.4f)).Gain(0.12f);
+                pad.Mix(note, 1f, bar * beat * 4);
+            }
+
+            for (int step = 0; step < 8; step++)
+            {
+                float hz = root * chordRoots[bar] * (step % 4 == 3 ? 1.4983f : 1f);
+                var p = new Phase();
+                var bass = Sound.Render(beat * 0.45f, (_, tt) => Osc.SoftSquare(p.Advance(hz, 44100), 2f))
+                    .Resonant(500f, 2f).Shape(tt => Env.Pluck(tt, 0.004f, 0.12f)).Gain(0.35f);
+                pad.Mix(bass, 1f, bar * beat * 4 + step * beat / 2);
+            }
+        }
+
+        var drums = Sound.Silence(seconds);
+        int n = (int)(44100 * 0.4f);
+        for (int b = 0; b < 8; b++)
+        {
+            float at = b * beat;
+            if (b % 2 == 0) drums.Mix(new Sound(Sfx.Boom(n, 160f, 50f, 0.12f, 45f, 0.9f)), 1f, at);
+            else drums.Mix(new Sound(Sfx.Crack(n, 2500f, 0.02f, 0.5f, b)).Mix(new Sound(Sfx.Debris(n, 800f, 6000f, 0.08f, 0.5f, b + 9))), 1f, at);
+            for (int h = 0; h < 2; h++)
+            {
+                drums.Mix(new Sound(Sfx.Debris((int)(44100 * 0.06f), 7000f, 16000f, 0.015f, 0.35f, b * 2 + h + 40)), 1f, at + h * beat / 2);
+            }
+        }
+
+        drums.Limit(1f);
+        return new MiniSynth.Music.MusicTrack(name, pad.ToLoop(seconds), drums.ToLoop(seconds), MiniSynth.Music.LayerMode.Additive, bpm);
+    }
 }

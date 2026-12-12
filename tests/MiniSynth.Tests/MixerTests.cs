@@ -140,6 +140,36 @@ public class MixerTests
     }
 
     [Fact]
+    public void FadeTo_takes_exactly_the_time_given()
+    {
+        var mixer = new Mixer(channels: 1);
+        var voice = mixer.Play(Constant(2f), volume: 0f);
+        voice.FadeTo(1f, 0.3f);
+        Assert.Equal(1f, voice.Volume);
+        var output = mixer.Render(0.5f, blockFrames: 77);
+        Assert.InRange(Array.FindIndex(output, v => v >= 1f), Dsp.Samples(0.299f), Dsp.Samples(0.301f));
+        Assert.InRange(output[Dsp.Samples(0.15f)], 0.49f, 0.51f);
+    }
+
+    [Fact]
+    public void PlayAt_starts_on_the_anchor_grid_and_counts_the_anchor_delay()
+    {
+        var mixer = new Mixer(channels: 1);
+        var anchor = mixer.Play(new OscillatorSource(_ => 0f, 1f), delay: 0.01f);
+        mixer.Render(0.05f);
+        mixer.PlayAt(Constant(0.01f), anchor, 0.025);
+        var output = mixer.Render(0.1f);
+        // The anchor has played 0.04 s; its next 0.025 s line is at 0.05 s, 0.01 s from now.
+        Assert.Equal((int)Math.Round(0.025 * Rate) * 2 - (Dsp.Samples(0.05f) - Dsp.Samples(0.01f)), Array.FindIndex(output, v => v != 0f));
+        Assert.True(anchor.Position > 0.1);
+
+        var fresh = new Mixer(channels: 1);
+        var waiting = fresh.Play(new OscillatorSource(_ => 0f, 1f), delay: 0.02f);
+        fresh.PlayAt(Constant(0.01f), waiting, 0.5);
+        Assert.Equal(Dsp.Samples(0.02f), Array.FindIndex(fresh.Render(0.05f), v => v != 0f));   // starts with the anchor
+    }
+
+    [Fact]
     public void Loops_play_past_the_end_and_can_skip_an_intro()
     {
         var mixer = new Mixer(channels: 1);
@@ -211,6 +241,8 @@ public class MixerTests
             var hum = mixer.Play(new OscillatorSource(p => Osc.SawBL(p, 8), 55f), volume: 0.3f);
             var first = mixer.Render(0.1f, block);
             laser.Pitch = 1.5f;
+            laser.FadeTo(0.2f, 0.07f);
+            mixer.PlayAt(Sfx.Ion(), hum, 0.033, volume: 0.4f);
             hum.Pan = 1f;
             hum.Stop(0.2f);
             mixer.Play(Sfx.Pike(), volume: 0.7f);

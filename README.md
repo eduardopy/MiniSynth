@@ -21,6 +21,7 @@ the port is exact, bit for bit.
 | `Sfx` | Ready-made sounds: laser, heavy laser, beam, ion, fire, flak, kinetic, missile, pike, hit, explosion |
 | `Wav` | 16-bit PCM bytes and WAV files, mono or stereo |
 | `Voices.Mixer` | Live playback: start, steer and stop voices from the game while the audio thread pulls samples |
+| `Music.MusicPlayer` | Two-layer game music: a base loop and a layer that swells with intensity, crossfades between tracks, starts on the bar, stingers on the beat |
 
 ## In code
 
@@ -155,19 +156,51 @@ stream.Play();
 Three 1024-frame buffers is about 70 ms of latency; fewer is snappier but gaps sooner on a slow frame.
 `mixer.Render(seconds)` renders offline in the same blocks, which is how the tests check it.
 
+## Music
+
+`MusicPlayer` plays game music the way REDSHIFT does. A track is a base loop plus an optional layer, kept
+sample-locked. As intensity rises the layer comes in at the same playback position, so an explore loop blooms
+into its combat version with no restart, and settles back when the fight ends.
+
+```csharp
+using MiniSynth.Music;
+
+var music = new MusicPlayer(mixer);                  // plays on mixer.Bus("music")
+var sector = new MusicTrack("sector-1", exploreLoop, combatStem, LayerMode.Additive, bpm: 110f);
+var boss = new MusicTrack("boss", bossCalm, bossFull, LayerMode.Crossfade, bpm: 140f);
+
+music.Play(sector);                                  // fades in over 1.2 s
+music.SetIntensity(1f, seconds: 1.5f);               // a fight starts
+music.Stinger(alarmHit, onBar: true);                // lands on the next bar line
+music.Play(boss, fadeSeconds: 2f, onBar: true);      // the boss track comes in on the bar
+music.SetIntensity(0f);                              // the fight ends
+```
+
+- **Additive:** the base stays full and the layer (a stem, like drums) fades in on top.
+- **Crossfade:** the base hands over to the layer (a full alternate mix) with equal power.
+- A layer of a different length is cut or padded to the base's length, so the two never drift.
+- Starts on a bar and stingers on a beat are worked out on the audio thread from the music's own sample
+  count, so they land on the exact sample whatever the frame rate.
+- `Sound.ToLoop(seconds)` folds a note's tail back onto the start, for loops that wrap without a cut.
+
+A track change fades the old track out linearly while the new one fades in, as REDSHIFT does. Two unrelated
+pieces dip a little in loudness through the middle of that fade.
+
 ## Hearing everything
 
 ```sh
 dotnet run --project samples/Preview -- out/ patches/
 ```
 
-That writes a WAV for every recipe and every patch into `out/`, plus `scene.wav`: three seconds of the live
-mixer with a throttled engine hum, panned shots and an explosion.
+That writes a WAV for every recipe and every patch into `out/`, plus two scenes. `scene.wav` is three seconds
+of the live mixer with a throttled engine hum, panned shots and an explosion. `music.wav` is twenty seconds of
+the music player on two synthesised tracks: a fight swells in, a stinger lands on the bar, the second track
+comes in on the bar, and it all fades out.
 
 ## Limits
 
-- Sounds are mono and rendered ahead of time; the mixer plays them live, in mono or stereo. It isn't a
-  music sequencer yet.
+- Sounds are mono and rendered ahead of time; the mixer plays them live, in mono or stereo. The music
+  player plays loops you've made; it isn't a sequencer or a tracker.
 - The plain low-pass and high-pass are one-pole filters (6 dB per octave). Use `passes` to steepen them, or
   the resonant filter for a sharper cut.
 - The resonant filter clamps its cutoff to a fifth of the sample rate to stay stable, so very high sweeps flatten out.
@@ -181,5 +214,6 @@ dotnet test
 ```
 
 Targets .NET 8. The tests cover the filters, the patch format, the WAV writer, the live mixer (including
-playing from one thread while another reads, and identical output whatever the block size) and the
-bit-for-bit match with REDSHIFT's original code.
+playing from one thread while another reads, and identical output whatever the block size), the music
+player (sample-locked layers, timed fades, bar and beat starts) and the bit-for-bit match with REDSHIFT's
+original code.

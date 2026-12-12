@@ -37,6 +37,16 @@ public class SoundTests
     }
 
     [Fact]
+    public void ToLoop_folds_the_tail_onto_the_start()
+    {
+        var sound = new Sound([1f, 2f, 3f, 4f, 5f], 4);
+        var loop = sound.ToLoop(0.75f);   // three samples at 4 Hz
+        Assert.Equal([5f, 7f, 3f], loop.Samples);
+        Assert.Equal([1f, 2f, 3f, 4f, 5f, 0f], sound.ToLoop(1.5f).Samples);
+        Assert.Throws<ArgumentOutOfRangeException>(() => sound.ToLoop(0f));
+    }
+
+    [Fact]
     public void Chain_changes_the_sound_in_place()
     {
         var sound = Sound.Render(0.2f, t => 3f * Osc.Sine(t, 220f));

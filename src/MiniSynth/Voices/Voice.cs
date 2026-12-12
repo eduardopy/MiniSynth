@@ -5,7 +5,7 @@ namespace MiniSynth.Voices;
 /// glides over a few milliseconds so it doesn't click.</summary>
 public sealed class Voice
 {
-    private float _volume;
+    private long _fade;          // target volume and glide seconds, packed so the audio thread reads both at once
     private float _pitch;
     private float _pan;
     private float _stopFade = -1f;
@@ -19,6 +19,9 @@ public sealed class Voice
     internal float CurrentPan;
     internal float FadeStep;
     internal bool Stopping;
+    internal long SeenFade;
+    internal float GlideStep;
+    private long _framesPlayed;
 
     internal Voice(long id, IVoiceSource source, Bus bus, float volume, float pitch, float pan, bool loops, int delayFrames)
     {
@@ -26,10 +29,12 @@ public sealed class Voice
         Source = source;
         Bus = bus;
         Loops = loops;
-        _volume = Mixer.Clean(volume, 0f, 4f, 1f);
+        float start = Mixer.Clean(volume, 0f, 4f, 1f);
+        _fade = Pack(start, 0f);
+        SeenFade = _fade;
         _pitch = Mixer.Clean(pitch, Mixer.MinPitch, Mixer.MaxPitch, 1f);
         _pan = Mixer.Clean(pan, -1f, 1f, 0f);
-        Gain = _volume;
+        Gain = start;
         CurrentPitch = _pitch;
         CurrentPan = _pan;
         DelayFrames = delayFrames;
@@ -45,11 +50,40 @@ public sealed class Voice
     /// <summary>False once the sound has ended or finished fading out.</summary>
     public bool IsPlaying => !_finished;
 
+    /// <summary>The volume the voice is at or heading to. Setting it glides there over a few milliseconds.</summary>
     public float Volume
     {
-        get => Volatile.Read(ref _volume);
-        set => Volatile.Write(ref _volume, Mixer.Clean(value, 0f, 4f, Volume));
+        get => Unpack(Volatile.Read(ref _fade)).Volume;
+        set => FadeTo(value, 0f);
     }
+
+    /// <summary>Glide to <paramref name="volume"/> over exactly <paramref name="seconds"/>, counted in samples.
+    /// For fades longer than a click guard, like music swelling in.</summary>
+    public void FadeTo(float volume, float seconds)
+    {
+        float v = Mixer.Clean(volume, 0f, 4f, Volume);
+        float s = float.IsFinite(seconds) ? Math.Clamp(seconds, 0f, 3600f) : 0f;
+        Volatile.Write(ref _fade, Pack(v, s));
+    }
+
+    /// <summary>Seconds of this voice heard so far, counting from after any delay. Updated once per mixer block.</summary>
+    public double Position => Volatile.Read(ref _framesPlayed) / (double)SampleRate;
+
+    internal int SampleRate { get; set; } = Dsp.DefaultSampleRate;
+
+    internal long FramesPlayed
+    {
+        get => Volatile.Read(ref _framesPlayed);
+        set => Volatile.Write(ref _framesPlayed, value);
+    }
+
+    internal long FadeRequest => Volatile.Read(ref _fade);
+
+    private static long Pack(float volume, float seconds)
+        => ((long)BitConverter.SingleToInt32Bits(volume) << 32) | (uint)BitConverter.SingleToInt32Bits(seconds);
+
+    internal static (float Volume, float Seconds) Unpack(long packed)
+        => (BitConverter.Int32BitsToSingle((int)(packed >> 32)), BitConverter.Int32BitsToSingle((int)packed));
 
     /// <summary>Playback rate: 1 is as rendered, 2 an octave up, 0.5 an octave down.</summary>
     public float Pitch

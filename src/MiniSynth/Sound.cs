@@ -93,6 +93,17 @@ public sealed class Sound
         return this;
     }
 
+    /// <summary>A new sound exactly <paramref name="seconds"/> long for looping: anything past the end, like a
+    /// note's release, is folded back onto the start, so the loop wraps without a cut.</summary>
+    public Sound ToLoop(float seconds)
+    {
+        int length = Dsp.Samples(seconds, SampleRate);
+        if (length <= 0) throw new ArgumentOutOfRangeException(nameof(seconds), "a loop needs at least one sample");
+        var loop = new float[length];
+        for (int i = 0; i < Samples.Length; i++) loop[i % length] += Samples[i];
+        return new Sound(loop, SampleRate);
+    }
+
     public Sound Clone() => new((float[])Samples.Clone(), SampleRate);
 
     /// <summary>16-bit little-endian PCM, clamped: the bytes MonoGame and FNA take as

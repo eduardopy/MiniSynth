@@ -14,7 +14,7 @@ public sealed class Mixer
     private const float StealFadeSeconds = 0.005f;
     private const float PitchGlideSeconds = 0.01f; // time constant for pitch and pan moves
 
-    private readonly ConcurrentQueue<Voice> _starting = new();
+    private readonly ConcurrentQueue<Start> _starting = new();
     private readonly ConcurrentDictionary<long, Voice> _playing = new();
     private readonly List<Voice> _active = [];
     private readonly object _busLock = new();
@@ -82,15 +82,45 @@ public sealed class Mixer
     /// <param name="loops">Whether the source plays until stopped. Endless voices are the last to be stolen.</param>
     public Voice Play(IVoiceSource source, float volume = 1f, float pitch = 1f, float pan = 0f, float delay = 0f, Bus? bus = null, bool loops = true)
     {
+        var voice = Create(source, volume, pitch, pan, loops, (int)(Clean(delay, 0f, 3600f, 0f) * SampleRate), bus);
+        _starting.Enqueue(new Start([voice], null, 0));
+        return voice;
+    }
+
+    /// <summary>Play a sound in time with <paramref name="anchor"/>: it starts on the next multiple of
+    /// <paramref name="gridSeconds"/> in the anchor's own timeline, worked out on the audio thread so it lands
+    /// on the exact sample. With a music loop as the anchor and one beat as the grid, a stinger lands on the beat.</summary>
+    public Voice PlayAt(Sound sound, Voice anchor, double gridSeconds, float volume = 1f, float pitch = 1f, float pan = 0f, Bus? bus = null)
+        => StartTogether([(new SampleSource(sound), volume, pitch, pan, false)], bus, anchor, gridSeconds)[0];
+
+    /// <summary>Start several voices on the same sample, optionally on the next grid line of an anchor voice.
+    /// They go to the audio thread as one unit, so a block can't fall between them.</summary>
+    internal Voice[] StartTogether(IReadOnlyList<(IVoiceSource Source, float Volume, float Pitch, float Pan, bool Loops)> parts, Bus? bus, Voice? anchor, double gridSeconds)
+    {
+        var voices = new Voice[parts.Count];
+        for (int i = 0; i < parts.Count; i++)
+        {
+            var (source, volume, pitch, pan, loops) = parts[i];
+            voices[i] = Create(source, volume, pitch, pan, loops, 0, bus);
+        }
+
+        double grid = double.IsFinite(gridSeconds) ? Math.Max(0, gridSeconds) : 0;
+        _starting.Enqueue(new Start(voices, anchor, (long)Math.Round(grid * SampleRate)));
+        return voices;
+    }
+
+    private Voice Create(IVoiceSource source, float volume, float pitch, float pan, bool loops, int delayFrames, Bus? bus)
+    {
         if (bus is not null && Array.IndexOf(_buses, bus) < 0)
         {
             throw new ArgumentException($"bus '{bus.Name}' belongs to another mixer; make it with Bus(name) on this one", nameof(bus));
         }
 
-        int delayFrames = (int)(Clean(delay, 0f, 3600f, 0f) * SampleRate);
-        var voice = new Voice(Interlocked.Increment(ref _nextId), source, bus ?? Effects, volume, pitch, pan, loops, delayFrames);
+        var voice = new Voice(Interlocked.Increment(ref _nextId), source, bus ?? Effects, volume, pitch, pan, loops, delayFrames)
+        {
+            SampleRate = SampleRate,
+        };
         _playing[voice.Id] = voice;
-        _starting.Enqueue(voice);
         return voice;
     }
 
@@ -108,9 +138,9 @@ public sealed class Mixer
         int frames = output.Length / Channels;
         if (frames == 0) return;
         Grow(frames);
-        Admit();
-
         float glide = 1f / (GlideSeconds * SampleRate);
+        Admit(glide);
+
         Master.Ramp(_master.AsSpan(0, frames), glide);
         foreach (var bus in _buses)
         {
@@ -147,14 +177,27 @@ public sealed class Mixer
         return output;
     }
 
-    private void Admit()
+    private void Admit(float glide)
     {
-        while (_starting.TryDequeue(out var voice))
+        while (_starting.TryDequeue(out var start))
         {
-            int live = 0;
-            foreach (var other in _active) if (!other.Stopping) live++;
-            if (live >= MaxVoices) Steal();
-            _active.Add(voice);
+            int delay = 0;
+            if (start.Anchor is not null)
+            {
+                long played = start.Anchor.FramesPlayed;
+                long wait = start.GridFrames <= 0 ? 0 : (start.GridFrames - played % start.GridFrames) % start.GridFrames;
+                delay = (int)Math.Min(int.MaxValue, wait + start.Anchor.DelayFrames);
+            }
+
+            foreach (var voice in start.Voices)
+            {
+                int live = 0;
+                foreach (var other in _active) if (!other.Stopping) live++;
+                if (live >= MaxVoices) Steal();
+                voice.DelayFrames += delay;
+                voice.GlideStep = glide;
+                _active.Add(voice);
+            }
         }
     }
 
@@ -204,7 +247,15 @@ public sealed class Mixer
         var mono = _mono.AsSpan(0, count);
         int made = voice.Source.Render(mono, _pitch.AsSpan(0, count), SampleRate);
         var busGains = _busGains[voice.Bus];
-        float target = voice.Volume, step = glide;
+        long fade = voice.FadeRequest;
+        if (fade != voice.SeenFade)
+        {
+            voice.SeenFade = fade;
+            var (to, seconds) = Voice.Unpack(fade);
+            voice.GlideStep = seconds <= 0f ? glide : MathF.Max(MathF.Abs(to - voice.Gain), 1e-6f) / (seconds * SampleRate);
+        }
+
+        float target = Voice.Unpack(voice.SeenFade).Volume, step = voice.GlideStep;
         float panTarget = voice.Pan;
         float pan = voice.CurrentPan, g = voice.Gain;
         bool stereo = Channels == 2;
@@ -233,6 +284,7 @@ public sealed class Mixer
 
         voice.Gain = g;
         voice.CurrentPan = pan;
+        voice.FramesPlayed += made;
         if (made < count) return false;           // the source ran out
         return !(voice.Stopping && g <= 0f);       // the fade has landed
     }
@@ -246,6 +298,8 @@ public sealed class Mixer
         _master = new float[size];
         foreach (var bus in _busGains.Keys.ToList()) _busGains[bus] = new float[size];
     }
+
+    private sealed record Start(Voice[] Voices, Voice? Anchor, long GridFrames);
 
     internal static float Slew(float value, float target, float step)
         => value < target ? MathF.Min(target, value + step) : MathF.Max(target, value - step);
