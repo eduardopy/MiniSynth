@@ -6,7 +6,7 @@ namespace MiniSynth;
 /// <summary>A sound described as data: layers of oscillators, each with a pitch path, an envelope, filters and
 /// effects, mixed and then run through the patch's own effects. Patches load from JSON, so a designer can tune
 /// a sound without touching code.</summary>
-public sealed record Patch
+public sealed partial record Patch
 {
     public string Name { get; init; } = "";
     public float Seconds { get; init; }

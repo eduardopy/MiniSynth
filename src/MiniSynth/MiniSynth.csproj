@@ -7,7 +7,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
     <PackageId>MiniSynth</PackageId>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <Description>A small, dependency-free synth for game sound effects: oscillators, envelopes, resonant filters, saturation, bit crush and reverb, rendered to float buffers or WAV.</Description>
     <PackageTags>audio;synth;sfx;procedural;monogame;fna;gamedev</PackageTags>
   </PropertyGroup>

@@ -17,7 +17,7 @@ the port is exact, bit for bit.
 | `Env` | Attack, exponential decay, pluck, linear sweep, exponential pitch drop, ADSR |
 | `Dsp` | One-pole low-pass and high-pass, a resonant state-variable low-pass with a moving cutoff, tanh soft clip, bitcrush, limit, normalize, fade, mix, and a small Schroeder reverb |
 | `Sound` | A buffer and its sample rate, with a fluent chain over `Dsp` |
-| `Patch` | A sound described in JSON: layers, pitch paths, envelopes, filters, effects |
+| `Patch` | A sound described in JSON: layers, pitch paths, envelopes, filters, effects. `Patch.Random` rolls one, sfxr-style; `Mutate` makes another like it |
 | `Sfx` | Ready-made sounds: laser, heavy laser, beam, ion, fire, flak, kinetic, missile, pike, hit, explosion |
 | `Wav` | 16-bit PCM bytes and WAV files, mono or stereo |
 | `Voices.Mixer` | Live playback: start, steer and stop voices from the game while the audio thread pulls samples |
@@ -186,6 +186,22 @@ music.SetIntensity(0f);                              // the fight ends
 A track change fades the old track out linearly while the new one fades in, as REDSHIFT does. Two unrelated
 pieces dip a little in loudness through the middle of that fade.
 
+## Rolling and mutating
+
+`Patch.Random` rolls a new patch, the way sfxr's buttons do. `Mutate` makes a variation of any patch, so you can
+keep pressing "another like that" until one fits:
+
+```csharp
+var coin = Patch.Random(PatchKind.Coin, seed: 12);   // Coin, Laser, Explosion, PowerUp, Hit, Jump, Blip
+var near = coin.Mutate(seed: 3, amount: 0.2f);        // 0 is a copy, 1 moves pitches up to an octave
+File.WriteAllText("coin.json", near.ToJson());        // keep the one you like as data
+```
+
+Both are seeded and use their own generator, so a seed gives the same patch on every machine and .NET version.
+Every result passes `Validate`. Mutation keeps the kinds of waves, filters and effects, nudges every number
+within a safe range (the reverb's feedback stays below 0.92 so it can't ring forever), and leaves the patch's
+own `limit` and `normalize` levels alone, so a mutant is never louder than its parent.
+
 ## Hearing everything
 
 ```sh
@@ -195,7 +211,8 @@ dotnet run --project samples/Preview -- out/ patches/
 That writes a WAV for every recipe and every patch into `out/`, plus two scenes. `scene.wav` is three seconds
 of the live mixer with a throttled engine hum, panned shots and an explosion. `music.wav` is twenty seconds of
 the music player on two synthesised tracks: a fight swells in, a stinger lands on the bar, the second track
-comes in on the bar, and it all fades out.
+comes in on the bar, and it all fades out. `roll-<kind>.wav` plays five rolls of each kind, saved alongside as
+`rolled/<kind>-<seed>.json`, and `mutants-<patch>.wav` plays each patch you named followed by five mutants of it.
 
 ## Limits
 

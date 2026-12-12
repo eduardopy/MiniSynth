@@ -1,5 +1,6 @@
 // Render every built-in recipe, and any patch files you name, to WAV files you can listen to, plus scene.wav:
-// three seconds of the live mixer (an engine hum that follows a throttle, panned shots, a stop and a fade).
+// three seconds of the live mixer (an engine hum that follows a throttle, panned shots, a stop and a fade), music.wav,
+// and rolls of every patch kind plus mutants of each patch you name.
 //   dotnet run --project samples/Preview -- out/            (recipes only)
 //   dotnet run --project samples/Preview -- out/ patches/   (recipes and every patch in the folder)
 using MiniSynth;
@@ -36,7 +37,41 @@ foreach (string arg in args.Skip(1))
 
 SaveScene(Path.Combine(outDir, "scene.wav"));
 SaveMusic(Path.Combine(outDir, "music.wav"));
+SaveRolls(outDir);
 return 0;
+
+// roll-<kind>.wav: five rolls of each kind, back to back, each saved as rolled/<kind>-<seed>.json to keep.
+// mutants-<patch>.wav: the bundled patch first, then five mutants of it at amount 0.3.
+void SaveRolls(string dir)
+{
+    string rolled = Directory.CreateDirectory(Path.Combine(dir, "rolled")).FullName;
+    foreach (var kind in Enum.GetValues<PatchKind>())
+    {
+        var patches = Enumerable.Range(1, 5).Select(seed => Patch.Random(kind, seed)).ToList();
+        foreach (var patch in patches) File.WriteAllText(Path.Combine(rolled, patch.Name + ".json"), patch.ToJson());
+        SaveSequence($"roll-{kind.ToString().ToLowerInvariant()}", patches);
+    }
+
+    foreach (string file in args.Skip(1).SelectMany(a => Directory.Exists(a) ? Directory.GetFiles(a, "*.json") : [a]).Order())
+    {
+        var parent = Patch.Load(file);
+        SaveSequence($"mutants-{Path.GetFileNameWithoutExtension(file)}", [parent, .. Enumerable.Range(1, 5).Select(seed => parent.Mutate(seed, 0.3f))]);
+    }
+}
+
+void SaveSequence(string name, IReadOnlyList<Patch> patches)
+{
+    const float Gap = 0.3f;
+    var track = Sound.Silence(0.01f);
+    float at = 0f;
+    foreach (var patch in patches)
+    {
+        track.Mix(patch.Render(), 1f, at);
+        at += patch.Seconds + Gap;
+    }
+
+    Save(name, track);
+}
 
 // The live mixer, driven the way a game would drive it: calls between reads, one block at a time.
 static void SaveScene(string path)
