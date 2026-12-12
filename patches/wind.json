@@ -1,0 +1,9 @@
+{
+  "name": "wind",
+  "seconds": 2.0,
+  "layers": [
+    { "wave": "noise", "envelope": { "attack": 0.6, "release": 0.8 },
+      "filters": [ { "type": "lowpass", "hz": 1200, "passes": 2 }, { "type": "sweep", "from": 400, "to": 1600, "q": 2.5 } ] }
+  ],
+  "effects": [ { "type": "normalize", "amount": 0.7 } ]
+}

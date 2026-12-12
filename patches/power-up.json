@@ -1,0 +1,11 @@
+{
+  "name": "power-up",
+  "seconds": 0.6,
+  "layers": [
+    { "wave": "triangle", "pitch": { "from": 300, "to": 1200, "vibratoHz": 18, "vibratoDepth": 25 },
+      "envelope": { "attack": 0.01, "release": 0.15 } },
+    { "wave": "square", "shape": 5, "gain": 0.25, "pitch": { "from": 600, "to": 2400 },
+      "envelope": { "attack": 0.01, "release": 0.15 }, "filters": [ { "type": "lowpass", "hz": 5000 } ] }
+  ],
+  "effects": [ { "type": "reverb", "tail": 0.2, "wet": 0.25 }, { "type": "normalize", "amount": 0.85 } ]
+}

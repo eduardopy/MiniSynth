@@ -1,0 +1,12 @@
+{
+  "name": "zap",
+  "seconds": 0.25,
+  "layers": [
+    { "wave": "saw", "detune": 1.007, "pitch": { "from": 2200, "to": 300, "tau": 0.02 },
+      "envelope": { "decay": 0.06 },
+      "filters": [ { "type": "sweep", "from": 7800, "to": 1400, "q": 3.2, "shape": 0.4 } ] },
+    { "wave": "noise", "gain": 0.5, "seconds": 0.015, "envelope": { "decay": 0.0035 },
+      "filters": [ { "type": "highpass", "hz": 4000 } ] }
+  ],
+  "effects": [ { "type": "softclip", "drive": 1.6 }, { "type": "reverb", "tail": 0.12, "wet": 0.2 }, { "type": "limit", "amount": 0.95 } ]
+}

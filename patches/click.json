@@ -1,0 +1,10 @@
+// A menu click: a short noise tick and a high ping.
+{
+  "name": "click",
+  "seconds": 0.06,
+  "layers": [
+    { "wave": "noise", "gain": 0.6, "envelope": { "decay": 0.004 }, "filters": [ { "type": "highpass", "hz": 2500 } ] },
+    { "wave": "sine", "gain": 0.4, "pitch": { "from": 2400, "to": 1800, "tau": 0.01 }, "envelope": { "decay": 0.008 } }
+  ],
+  "effects": [ { "type": "limit", "amount": 0.8 } ]
+}

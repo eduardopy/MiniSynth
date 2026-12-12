@@ -1,0 +1,10 @@
+{
+  "name": "jump",
+  "seconds": 0.28,
+  "layers": [
+    { "wave": "square", "shape": 7, "pitch": { "from": 180, "to": 720 },
+      "envelope": { "attack": 0.004, "release": 0.08 },
+      "filters": [ { "type": "lowpass", "hz": 4000 } ] }
+  ],
+  "effects": [ { "type": "bitcrush", "bits": 6, "hold": 2 }, { "type": "normalize", "amount": 0.8 } ]
+}
