@@ -8,6 +8,9 @@ It came out of REDSHIFT, where every weapon, impact and control sound is synthes
 in `Sfx` are that game's sounds, and a test renders them against a copy of the game's original code to prove
 the port is exact, bit for bit.
 
+The sounds are a homage to FTL: Faster Than Light, which inspired them. The effects are synthesised from code,
+the repository holds no audio from that game, and this project isn't affiliated with Subset Games.
+
 ## What's in it
 
 | Type | What it does |
