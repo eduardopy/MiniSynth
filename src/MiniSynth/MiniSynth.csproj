@@ -8,6 +8,8 @@
     <NoWarn>$(NoWarn);CS1591;CS1573</NoWarn>
     <PackageId>MiniSynth</PackageId>
     <Version>0.4.0</Version>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Authors>eduardopy</Authors>
     <Description>A small, dependency-free synth for game sound effects: oscillators, envelopes, resonant filters, saturation, bit crush and reverb, rendered to float buffers or WAV.</Description>
     <PackageTags>audio;synth;sfx;procedural;monogame;fna;gamedev</PackageTags>
   </PropertyGroup>

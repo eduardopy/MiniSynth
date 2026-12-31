@@ -224,6 +224,10 @@ comes in on the bar, and it all fades out. `roll-<kind>.wav` plays five rolls of
 - Rendering is deterministic for the same runtime and CPU family. Bit-exact output across different CPUs
   isn't promised, because `MathF.Sin` and `MathF.Tanh` may differ in the last bit between platforms.
 
+## History
+
+Started in June 2026 as the sound engine for my own game, and rebuilt as a library in December.
+
 ## Building
 
 ```sh
@@ -234,3 +238,7 @@ Targets .NET 8. The tests cover the filters, the patch format, the WAV writer, t
 playing from one thread while another reads, and identical output whatever the block size), the music
 player (sample-locked layers, timed fades, bar and beat starts) and the bit-for-bit match with REDSHIFT's
 original code.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
